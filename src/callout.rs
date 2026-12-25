@@ -309,15 +309,12 @@ mod ui_tests {
             gpui_kit::init(cx);
             crate::bind_view_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(w, cx);
-                    app.add_document(None, source.into(), None, w, cx);
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |w, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(w, cx);
+                app.add_document(None, source.into(), None, w, cx);
+                app
             })
-            .unwrap()
         });
         let draw = |cx: &mut TestAppContext| {
             cx.update_window(handle, |_, w, cx| {

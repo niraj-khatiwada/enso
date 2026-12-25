@@ -59,26 +59,20 @@ Download enso for your platform from the [website](https://enso.codeforreal.com/
 
 ### Tech
 
-enso is written in Rust🦀 with [GPUI](https://www.gpui.rs/) and [GPUI Kit](https://crates.io/crates/gpui-kit), and drawn by the GPU: no webview, no Electron. It's a single binary with its reading fonts bundled. Your notes stay plain Markdown files in your own folders, and nothing is sent anywhere: spell check runs on your computer, and the only network requests are web images in your notes and a daily check for a new version (both can be turned off in Settings).
+enso is written in Rust🦀 with [GPUI Fast](https://github.com/longbridge/gpui-fast) and [GPUI Kit](https://crates.io/crates/gpui-kit), and drawn by the GPU: no webview, no Electron. It's a single binary with its reading fonts bundled. Your notes stay plain Markdown files in your own folders, and nothing is sent anywhere: spell check runs on your computer, and the only network requests are web images in your notes and a daily check for a new version (both can be turned off in Settings).
 
 ### Building
-Make sure the [Rust](https://rust-lang.org/) toolchain (1.95 or later) is installed. On Linux, also install GPUI's native libraries (a C/C++ toolchain, pkg-config, fontconfig, Wayland/X11 development libraries and a Vulkan driver).
+Install [rustup](https://rustup.rs/). The repository pins Rust 1.100.1 in `rust-toolchain.toml`. Run `rustup component add clippy rustfmt` for linting and formatting. On Linux, also install GPUI's native libraries (a C/C++ toolchain, pkg-config, fontconfig, Wayland/X11 development libraries and a Vulkan driver).
 
-Local Development:
-```
-cargo run
-cargo run -- /path/to/note.md
-cargo run -- /path/to/folder
-```
+Enso uses GPUI Kit 0.13 with the GPUI Fast backend. Keep the [editor history patch](vendor/gpui-base/ENSO-PATCH.md) and [macOS sidebar patch](vendor/gpui-fast-macos/ENSO-PATCH.md) in sync with the locked versions when updating GPUI.
 
-Tests:
-```
-cargo test --locked --features ui-tests
-```
+Run `make` to list the available commands. Use `make dev` to start enso, or `cargo run --locked -- /path/to/note.md` to open a specific note or folder.
 
-Production Build:
-- macOS: `make build.macos` makes `target/enso.app` and its disk image (`make` lists every target).
-- Windows & Linux: `cargo build --release`; `scripts/package-linux.sh` makes the Linux packages.
+- `make check` type-checks the app. `make test` runs the app, UI and Quick Look tests.
+- `make build` builds the debug binary. `make release` builds the optimized binary.
+- On macOS, `make app` builds `target/enso.app` with Quick Look. `make dmg` also creates the disk image. Use `make dmg.intel` for Intel Macs.
+- On Windows, `make windows` (or `pwsh -NoProfile -File ./scripts/build-windows.ps1`) builds a portable ZIP and an installer in `dist/` for the native Rust toolchain. Use PowerShell 7 and Inno Setup 6. Pass `-Mode Portable` to the script for a ZIP alone without Inno Setup.
+- On x64 or ARM64 Linux, `make linux` builds an AppImage, DEB, RPM and tarball in `dist/`. Install `cargo-deb`, `cargo-generate-rpm`, `dpkg-dev`, `file` and `curl` first. The script downloads linuxdeploy on first use.
 
 Releases are built by `.github/workflows/release.yml` (Actions → Release → Run workflow) into a draft GitHub Release, with its notes from [CHANGELOG.md](./CHANGELOG.md).
 

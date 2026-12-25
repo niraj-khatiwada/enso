@@ -49,6 +49,67 @@ pub struct Item {
     pub range: Range<usize>,
 }
 
+impl Leaf {
+    /// Move every source range by `delta` (an edit before this text).
+    fn shift(&mut self, delta: isize) {
+        let shift = |at: usize| (at as isize + delta).max(0) as usize;
+        self.span.start = shift(self.span.start);
+        self.span.end = shift(self.span.end);
+        self.flow.shift_source(delta);
+        match &mut self.kind {
+            Kind::Text { block } => {
+                block.start = shift(block.start);
+                block.end = shift(block.end);
+            }
+            Kind::Item(item) => {
+                item.line_start = shift(item.line_start);
+                item.prefix.start = shift(item.prefix.start);
+                item.prefix.end = shift(item.prefix.end);
+                if let Some((range, _)) = &mut item.checkbox {
+                    range.start = shift(range.start);
+                    range.end = shift(range.end);
+                }
+                item.range.start = shift(item.range.start);
+                item.range.end = shift(item.range.end);
+            }
+            Kind::Quote { .. } | Kind::Code { .. } | Kind::Cell { .. } => {}
+        }
+    }
+}
+
+/// Add `by` to every leaf index in `shape` (a fragment read on its own
+/// numbers its leaves from zero).
+fn offset_shape(shape: &mut Shape, by: usize) {
+    offset_shape_by(shape, by as isize);
+}
+
+/// Add `by` (either sign) to every leaf index in `shape`.
+fn offset_shape_by(shape: &mut Shape, by: isize) {
+    let shift = |i: &mut usize| *i = (*i as isize + by).max(0) as usize;
+    match shape {
+        Shape::Text(i) | Shape::Code(i) => shift(i),
+        Shape::List(rows) => {
+            for row in rows {
+                shift(&mut row.leaf);
+            }
+        }
+        Shape::Quote(leaves) => {
+            for leaf in leaves {
+                shift(leaf);
+            }
+        }
+        Shape::Table { rows, .. } => {
+            for row in rows {
+                for leaf in row {
+                    shift(leaf);
+                }
+            }
+        }
+        Shape::Note { leaf, .. } => shift(leaf),
+        Shape::Other => {}
+    }
+}
+
 /// A top-level block as the page draws it.
 #[derive(Clone, Debug)]
 pub enum Shape {
@@ -104,6 +165,15 @@ pub struct Page {
     pub blocks: Vec<(Range<usize>, Shape)>,
     /// Every leaf, in reading order.
     pub leaves: Vec<Leaf>,
+    /// The note's `[id]: url` definitions and footnote numbers, kept
+    /// from the whole read so a changed stretch can be re-read on its
+    /// own (see `update_incremental`).
+    pub(crate) definitions: std::collections::HashMap<String, String>,
+    pub(crate) footnotes: std::collections::HashMap<String, usize>,
+    /// The definitions' and footnote definitions' own Markdown, so a
+    /// stretch re-read on its own still resolves its links and notes.
+    pub(crate) definition_sources: std::collections::HashMap<String, String>,
+    pub(crate) footnote_sources: std::collections::HashMap<String, String>,
 }
 
 impl Page {
@@ -133,6 +203,147 @@ impl Page {
         true
     }
 
+    /// Re-read only the stretch `old`→`new` changed, splicing the fresh
+    /// blocks and leaves in and shifting everything after by the
+    /// edit's delta. `false` when the change is one this can't safely
+    /// take (a footnote or definition appearing or changing, nothing
+    /// to splice into): the caller re-reads the note whole. No block
+    /// may be shown as its Markdown (the caller checks `raw`).
+    pub fn update_incremental(&mut self, old: &str, new: &str) -> bool {
+        if self.blocks.is_empty() || old == new {
+            return false;
+        }
+        // The one changed stretch, on char boundaries in both texts.
+        let mut start = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+        while start > 0 && (!old.is_char_boundary(start) || !new.is_char_boundary(start)) {
+            start -= 1;
+        }
+        let room = old.len().min(new.len()) - start;
+        let mut suffix = old.bytes().rev().zip(new.bytes().rev()).take(room).take_while(|(a, b)| a == b).count();
+        while suffix > 0 && (!old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix)) {
+            suffix -= 1;
+        }
+        let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+        let delta = new_end as isize - old_end as isize;
+        // A one-byte edit can complete a fence or change a definition's
+        // destination. Inspect whole affected lines in both versions.
+        let changes_context = |source: &str, end: usize| {
+            let from = source[..start].rfind('\n').map_or(0, |i| i + 1);
+            let to = source[end..].find('\n').map_or(source.len(), |i| end + i);
+            source[from..to].lines().any(|line| {
+                line.contains("]:") || ["```", "~~~", "$$"].iter().any(|marker| line.trim_start().starts_with(marker))
+            })
+        };
+        if old[start..old_end].contains("[^")
+            || new[start..new_end].contains("[^")
+            || changes_context(old, old_end)
+            || changes_context(new, new_end)
+        {
+            return false;
+        }
+        // The blocks touched, plus one either side: a change on the
+        // blank lines between blocks belongs to all of them, and a
+        // change can merge or split at a boundary.
+        let mut first = match self.blocks.iter().position(|(r, _)| r.end >= start) {
+            Some(i) => i,
+            None => self.blocks.len() - 1,
+        };
+        let mut last = match self.blocks.iter().rposition(|(r, _)| r.start <= old_end) {
+            Some(i) => i,
+            None => 0,
+        };
+        if last < first {
+            last = first;
+        }
+        first = first.saturating_sub(1);
+        last = (last + 1).min(self.blocks.len() - 1);
+        let shift_pos = |at: usize| if at <= start { at } else { (at as isize + delta).max(0) as usize };
+        let frag_old_start = self.blocks[first].0.start;
+        let frag_old_end = self.blocks[last].0.end.max(old_end);
+        let frag_new_start = shift_pos(frag_old_start).min(start).min(new.len());
+        let frag_new_end = shift_pos(frag_old_end).max(new_end).min(new.len());
+        let first_leaf = self.leaves.iter().position(|l| l.span.start >= frag_old_start).unwrap_or(self.leaves.len());
+        let last_leaf = self
+            .leaves
+            .iter()
+            .position(|l| l.span.start > frag_old_end)
+            .unwrap_or(self.leaves.len());
+        // Re-read the stretch on its own, with the note's definitions
+        // and footnote numbers from the whole read. The definitions
+        // themselves are appended for the parse (without them the
+        // parser reads reference links and footnote marks in the
+        // stretch as plain text), then trimmed away again.
+        let mut slice = new[frag_new_start..frag_new_end].to_string();
+        for def in self.definition_sources.values().chain(self.footnote_sources.values()) {
+            slice.push_str("\n\n");
+            slice.push_str(def);
+        }
+        let mut tree = parse(&slice);
+        let lines = new[..frag_new_start].matches('\n').count();
+        shift(&mut tree, frag_new_start, slice.len(), lines);
+        if let Some(children) = tree.children_mut() {
+            children.retain(|n| n.position().is_some_and(|p| p.start.offset < frag_new_end));
+        }
+        clamp_tree(&mut tree, frag_new_end);
+        let mut frag = flow::with_definitions(self.definitions.clone(), self.footnotes.clone(), || {
+            Self::read_tree(new, &tree, None)
+        });
+        // A block at the slice's edge can reach into the appended
+        // definitions: clamp it back to the stretch it belongs to.
+        for (range, shape) in &mut frag.blocks {
+            range.end = range.end.min(frag_new_end);
+            if let Shape::Table { end, .. } = shape {
+                *end = (*end).min(frag_new_end);
+            }
+        }
+        for leaf in &mut frag.leaves {
+            leaf.span.end = leaf.span.end.min(frag_new_end);
+            if let Kind::Item(item) = &mut leaf.kind {
+                item.range.end = item.range.end.min(frag_new_end);
+            }
+        }
+        for (_, shape) in &mut frag.blocks {
+            offset_shape(shape, first_leaf);
+        }
+        let new_blocks = frag.blocks.len();
+        let new_leaves = frag.leaves.len();
+        let leaf_delta = new_leaves as isize - (last_leaf - first_leaf) as isize;
+        self.blocks.splice(first..=last, frag.blocks);
+        self.leaves.splice(first_leaf..last_leaf, frag.leaves);
+        // A block read at the slice's edge can take in the blank lines
+        // after it that a whole read leaves to the gap: trim its end
+        // (and a table's, an item's) back to its own line's terminator.
+        if new_blocks > 0 {
+            let trim = |end: &mut usize| {
+                while new.as_bytes()[..*end].ends_with(b"\n\n") {
+                    *end -= 1;
+                }
+            };
+            let last = first + new_blocks - 1;
+            trim(&mut self.blocks[last].0.end);
+            if let Shape::Table { end, .. } = &mut self.blocks[last].1 {
+                trim(end);
+            }
+            for leaf in &mut self.leaves[first_leaf..first_leaf + new_leaves] {
+                if let Kind::Item(item) = &mut leaf.kind {
+                    trim(&mut item.range.end);
+                }
+            }
+        }
+        for (range, shape) in &mut self.blocks[first + new_blocks..] {
+            range.start = shift_pos(range.start);
+            range.end = shift_pos(range.end);
+            offset_shape_by(shape, leaf_delta);
+            if let Shape::Table { end, .. } = shape {
+                *end = shift_pos(*end);
+            }
+        }
+        for leaf in &mut self.leaves[first_leaf + new_leaves..] {
+            leaf.shift(delta);
+        }
+        true
+    }
+
     #[cfg(test)]
     pub fn read(source: &str) -> Self {
         Self::read_with_raw(source, None)
@@ -143,7 +354,7 @@ impl Page {
     pub fn read_with_raw(source: &str, raw: Option<Range<usize>>) -> Self {
         let tree = parse(source);
         // The note's `[id]: url` definitions, for reference links.
-        let definitions = tree
+        let definitions: std::collections::HashMap<String, String> = tree
             .children()
             .into_iter()
             .flatten()
@@ -152,6 +363,25 @@ impl Page {
                 _ => None,
             })
             .collect();
+        let sources_of = |want: &dyn Fn(&Node) -> Option<String>| {
+            tree.children()
+                .into_iter()
+                .flatten()
+                .filter_map(|node| {
+                    let id = want(node)?;
+                    let at = node.position()?;
+                    Some((id.to_lowercase(), source[at.start.offset..at.end.offset].to_string()))
+                })
+                .collect::<std::collections::HashMap<String, String>>()
+        };
+        let definition_sources = sources_of(&|node| match node {
+            Node::Definition(d) => Some(d.identifier.clone()),
+            _ => None,
+        });
+        let footnote_sources = sources_of(&|node| match node {
+            Node::FootnoteDefinition(d) => Some(d.identifier.clone()),
+            _ => None,
+        });
         // Footnotes are numbered in the order the note first marks them.
         let mut footnotes = std::collections::HashMap::new();
         fn number(node: &Node, footnotes: &mut std::collections::HashMap<String, usize>) {
@@ -164,7 +394,12 @@ impl Page {
             }
         }
         number(&tree, &mut footnotes);
-        flow::with_definitions(definitions, footnotes, || Self::read_tree(source, &tree, raw))
+        let mut page = flow::with_definitions(definitions.clone(), footnotes.clone(), || Self::read_tree(source, &tree, raw));
+        page.definitions = definitions;
+        page.footnotes = footnotes;
+        page.definition_sources = definition_sources;
+        page.footnote_sources = footnote_sources;
+        page
     }
 
     fn read_tree(source: &str, tree: &Node, raw: Option<Range<usize>>) -> Self {
@@ -183,35 +418,28 @@ impl Page {
                 }
                 continue;
             }
-            let shape = match node {
-                // Only images on the line: drawn as the reader draws them, with
-                // their own controls (size, alignment).
-                Node::Paragraph(p)
-                    if p.children.iter().any(|c| matches!(c, Node::Image(_)))
-                        && p.children.iter().all(|c| match c {
-                            Node::Image(_) => true,
-                            Node::Text(t) => t.value.trim().is_empty(),
-                            _ => false,
-                        }) =>
-                {
-                    Shape::Other
-                }
-                Node::Paragraph(p) => text(&mut page, source, None, &p.children, range.clone()),
-                Node::Heading(h) => text(&mut page, source, Some(h.depth), &h.children, range.clone()),
+            // A list or quote holding something with no line of its own
+            // (a rule in an item, a heading in a quote): the supported
+            // items and lines stay editable, and only the rest is drawn
+            // whole. A footnote of several paragraphs and a link
+            // definition (never drawn) are handled here too.
+            match node {
                 Node::List(list) => {
                     let mark = page.leaves.len();
                     let mut rows = Vec::new();
                     if list_rows(&mut page, source, list, 0, None, &mut rows).is_some() {
-                        Shape::List(rows)
+                        page.blocks.push((range.clone(), Shape::List(rows)));
                     } else {
                         page.leaves.truncate(mark);
-                        Shape::Other
+                        let mut segments = list_item_segments(&mut page, source, list, 0, None);
+                        if segments.is_empty() {
+                            segments.push((range.clone(), Shape::Other));
+                        }
+                        page.blocks.extend(segments);
                     }
+                    continue;
                 }
-                // A callout (`> [!NOTE]`): drawn as the reader draws it, edited
-                // as its Markdown.
-                Node::Blockquote(_) if crate::callout::Callout::parse(node).is_some() => Shape::Other,
-                Node::Blockquote(quote) => {
+                Node::Blockquote(quote) if crate::callout::Callout::parse(node).is_none() => {
                     let mark = page.leaves.len();
                     let mut leaves = Vec::new();
                     let ok = quote.children.iter().all(|child| {
@@ -227,19 +455,84 @@ impl Page {
                         true
                     });
                     if ok && !leaves.is_empty() {
-                        Shape::Quote(leaves)
-                    } else {
-                        // A quote holding lists or code: its lines as rows.
-                        page.leaves.truncate(mark);
-                        let mut rows = Vec::new();
-                        if quote_rows(&mut page, source, quote, 0, false, &mut rows).is_some() && !rows.is_empty() {
-                            Shape::List(rows)
+                        page.blocks.push((range.clone(), Shape::Quote(leaves)));
+                        continue;
+                    }
+                    page.leaves.truncate(mark);
+                    let mut rows = Vec::new();
+                    if quote_rows(&mut page, source, quote, 0, false, &mut rows).is_some() && !rows.is_empty() {
+                        page.blocks.push((range.clone(), Shape::List(rows)));
+                        continue;
+                    }
+                    page.leaves.truncate(mark);
+                    let mut segments = quote_child_segments(&mut page, source, quote);
+                    if segments.is_empty() {
+                        segments.push((range.clone(), Shape::Other));
+                    }
+                    page.blocks.extend(segments);
+                    continue;
+                }
+                Node::FootnoteDefinition(note)
+                    if note.children.len() > 1
+                        && note.children.iter().all(|c| matches!(c, Node::Paragraph(_))) =>
+                {
+                    let mark = page.leaves.len();
+                    let mut segments = Vec::new();
+                    let mut ok = true;
+                    for (i, child) in note.children.iter().enumerate() {
+                        let Node::Paragraph(p) = child else { unreachable!() };
+                        let Some(at) = p.position.as_ref().map(|p| p.start.offset..p.end.offset) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(mut flow) = flow::from_inline(source, None, &p.children, at.end) else {
+                            ok = false;
+                            break;
+                        };
+                        let end = flow.take_trailing_spaces(source, at.end);
+                        page.leaves.push(Leaf { span: at.start..end, flow, kind: Kind::Text { block: range.clone() } });
+                        let leaf = page.leaves.len() - 1;
+                        if i == 0 {
+                            let number = flow::footnote_number(&note.identifier, note.label.as_deref());
+                            segments.push((range.start..end, Shape::Note { leaf, number }));
                         } else {
-                            page.leaves.truncate(mark);
-                            Shape::Other
+                            segments.push((at.start..end, Shape::Text(leaf)));
                         }
                     }
+                    if ok {
+                        page.blocks.extend(segments);
+                    } else {
+                        page.leaves.truncate(mark);
+                        page.blocks.push((range.clone(), Shape::Other));
+                    }
+                    continue;
                 }
+                // A link definition is never drawn, and never typed in.
+                Node::Definition(_) => continue,
+                _ => {}
+            }
+            let shape = match node {
+                // Only images on the line: drawn as the reader draws them, with
+                // their own controls (size, alignment).
+                Node::Paragraph(p)
+                    if p.children.iter().any(|c| matches!(c, Node::Image(_)))
+                        && p.children.iter().all(|c| match c {
+                            Node::Image(_) => true,
+                            Node::Text(t) => t.value.trim().is_empty(),
+                            _ => false,
+                        }) =>
+                {
+                    Shape::Other
+                }
+                Node::Paragraph(p) => text(&mut page, source, None, &p.children, range.clone()),
+                Node::Heading(h) => text(&mut page, source, Some(h.depth), &h.children, range.clone()),
+                // Lists, quotes and multi-paragraph footnotes are handled
+                // above, where an unsupported part falls back on its own
+                // instead of taking the whole block with it. A callout
+                // (`> [!NOTE]`) is drawn as the reader draws it, edited as
+                // its Markdown.
+                Node::List(_) => Shape::Other,
+                Node::Blockquote(_) => Shape::Other,
                 Node::Table(table) => {
                     let mark = page.leaves.len();
                     match table_rows(&mut page, source, table) {
@@ -318,13 +611,18 @@ fn table_rows(page: &mut Page, source: &str, table: &markdown::mdast::Table) -> 
             let raw = &source[at.start.offset..at.end.offset];
             let after_pipe = at.start.offset + usize::from(raw.starts_with('|'));
             let empty_at = after_pipe + usize::from(source[after_pipe..].starts_with(' ') && !source[after_pipe..].starts_with(" |"));
-            let flow = flow::from_inline(source, None, &cell.children, empty_at)?;
             let start = cell.children.first().and_then(|n| n.position()).map_or(empty_at, |p| p.start.offset);
             let text_end = cell.children.last().and_then(|n| n.position()).map_or(empty_at, |p| p.end.offset);
             // The cell runs up to its closing `|`, so the caret stays in it on
             // the padding (which isn't drawn: aligned tables pad with spaces).
-            let pipe = source[text_end..].find('|').map_or(text_end, |n| text_end + n);
+            // Rows without a trailing pipe end at the first line break.
+            let padding = source[text_end..].bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+            let pipe = text_end + padding;
             let span = start..pipe.max(start);
+            // A cell this editor can't draw as marked-up text is plain
+            // text in place: the table around it stays a table.
+            let flow = flow::from_inline(source, None, &cell.children, empty_at)
+                .unwrap_or_else(|| flow::Flow::plain(source, span.clone()));
             page.leaves.push(Leaf { span, flow, kind: Kind::Cell { row: r, col: c } });
             cells.push(page.leaves.len() - 1);
         }
@@ -423,6 +721,18 @@ pub(crate) fn parse(source: &str) -> Node {
 }
 
 /// Move a parsed part's positions by `by`, to where it is in the note.
+/// Pull every position's end back to `end`.
+fn clamp_tree(node: &mut Node, end: usize) {
+    if let Some(position) = node.position_mut() {
+        position.end.offset = position.end.offset.min(end);
+    }
+    if let Some(children) = node.children_mut() {
+        for child in children {
+            clamp_tree(child, end);
+        }
+    }
+}
+
 fn shift(node: &mut Node, by: usize, limit: usize, lines: usize) {
     if let Some(position) = node.position_mut() {
         // Positions must stay inside the original part of the note.
@@ -533,38 +843,95 @@ fn list_rows(page: &mut Page, source: &str, list: &List, depth: usize, quote: Op
     let mut number = list.start.unwrap_or(1);
     for child in &list.children {
         let Node::ListItem(item) = child else { return None };
-        let leaf = item_leaf(source, item)?;
-        let task = match &leaf.leaf.kind {
-            Kind::Item(item) => item.checkbox.as_ref().map(|(_, done)| *done),
-            _ => None,
-        };
-        page.leaves.push(leaf.leaf);
-        let marker = match task {
-            Some(done) => Marker::Task(done),
-            None if list.ordered => Marker::Number(number),
-            None => Marker::Bullet,
-        };
-        number += 1;
-        rows.push(Row { leaf: page.leaves.len() - 1, depth, marker, quote });
-        let first_is_text = matches!(item.children.first(), Some(Node::Paragraph(_)));
-        for nested in item.children.iter().skip(usize::from(first_is_text)) {
-            match nested {
-                Node::List(nested) => list_rows(page, source, nested, depth + 1, quote, rows)?,
-                Node::Paragraph(p) => {
-                    let leaf = paragraph_leaf(source, p)?;
-                    page.leaves.push(leaf);
-                    rows.push(Row { leaf: page.leaves.len() - 1, depth, marker: Marker::Continue, quote });
+        number = item_row(page, source, item, list.ordered, number, depth, quote, rows)?;
+    }
+    Some(())
+}
+
+/// One list item as rows, and the number the next ordered item takes.
+/// `None` when the item holds something with no line of its own (a
+/// table, a rule, HTML…): its caller keeps the leaves it made so far
+/// out by truncating back to before the item.
+fn item_row(
+    page: &mut Page,
+    source: &str,
+    item: &ListItem,
+    ordered: bool,
+    number: u32,
+    depth: usize,
+    quote: Option<(usize, bool)>,
+    rows: &mut Vec<Row>,
+) -> Option<u32> {
+    let leaf = item_leaf(source, item)?;
+    let task = match &leaf.leaf.kind {
+        Kind::Item(item) => item.checkbox.as_ref().map(|(_, done)| *done),
+        _ => None,
+    };
+    page.leaves.push(leaf.leaf);
+    let marker = match task {
+        Some(done) => Marker::Task(done),
+        None if ordered => Marker::Number(number),
+        None => Marker::Bullet,
+    };
+    rows.push(Row { leaf: page.leaves.len() - 1, depth, marker, quote });
+    let first_is_text = matches!(item.children.first(), Some(Node::Paragraph(_)));
+    for nested in item.children.iter().skip(usize::from(first_is_text)) {
+        match nested {
+            Node::List(nested) => list_rows(page, source, nested, depth + 1, quote, rows)?,
+            Node::Paragraph(p) => {
+                let leaf = paragraph_leaf(source, p)?;
+                page.leaves.push(leaf);
+                rows.push(Row { leaf: page.leaves.len() - 1, depth, marker: Marker::Continue, quote });
+            }
+            Node::Code(code) => {
+                page.leaves.push(code_leaf(source, code)?);
+                rows.push(Row { leaf: page.leaves.len() - 1, depth, marker: Marker::Continue, quote });
+            }
+            Node::Blockquote(inner) => quote_rows(page, source, inner, depth, true, rows)?,
+            _ => return None,
+        }
+    }
+    Some(number + 1)
+}
+
+/// A list whose items don't all become rows: each run of items that do
+/// is a list on the page, and each item that doesn't is drawn whole on
+/// its own, so one rule or table in an item doesn't take the list down.
+fn list_item_segments(page: &mut Page, source: &str, list: &List, depth: usize, quote: Option<(usize, bool)>) -> Vec<(Range<usize>, Shape)> {
+    let mut segments = Vec::new();
+    let mut rows = Vec::new();
+    let (mut start, mut end) = (None::<usize>, 0);
+    let mut number = list.start.unwrap_or(1);
+    for child in &list.children {
+        let Node::ListItem(item) = child else { continue };
+        let Some(at) = item.position.as_ref() else { continue };
+        let item_range = at.start.offset..at.end.offset;
+        let mark = page.leaves.len();
+        let mut tried = Vec::new();
+        match item_row(page, source, item, list.ordered, number, depth, quote, &mut tried) {
+            Some(next) => {
+                number = next;
+                if start.is_none() {
+                    start = Some(item_range.start);
                 }
-                Node::Code(code) => {
-                    page.leaves.push(code_leaf(source, code)?);
-                    rows.push(Row { leaf: page.leaves.len() - 1, depth, marker: Marker::Continue, quote });
+                end = item_range.end;
+                rows.extend(tried);
+            }
+            None => {
+                page.leaves.truncate(mark);
+                // The item still takes its number: the next one counts on.
+                number += 1;
+                if let Some(from) = start.take() {
+                    segments.push((from..end, Shape::List(std::mem::take(&mut rows))));
                 }
-                Node::Blockquote(inner) => quote_rows(page, source, inner, depth, true, rows)?,
-                _ => return None,
+                segments.push((item_range, Shape::Other));
             }
         }
     }
-    Some(())
+    if let Some(from) = start {
+        segments.push((from..end, Shape::List(rows)));
+    }
+    segments
 }
 
 /// A paragraph in a container, as a line that keeps the container's lead.
@@ -596,6 +963,84 @@ fn quote_rows(page: &mut Page, source: &str, quote: &markdown::mdast::Blockquote
         }
     }
     Some(())
+}
+
+/// A paragraph in a quote, as a line that keeps the quote's lead.
+fn quote_para_leaf(source: &str, p: &markdown::mdast::Paragraph) -> Option<Leaf> {
+    let at = p.position.as_ref()?;
+    let mut flow = flow::from_inline(source, None, &p.children, at.end.offset)?;
+    let end = flow.take_trailing_spaces(source, at.end.offset);
+    Some(Leaf { span: at.start.offset..end, flow, kind: Kind::Quote { lead: lead_of(source, at.start.offset) } })
+}
+
+/// A quote whose lines don't all become rows or quote paragraphs: each
+/// run of paragraphs is a quote on the page, lists and code are rows,
+/// and anything else (a heading, a table…) is drawn whole on its own,
+/// so it doesn't take the quote down with it.
+fn quote_child_segments(page: &mut Page, source: &str, quote: &markdown::mdast::Blockquote) -> Vec<(Range<usize>, Shape)> {
+    fn flush(segments: &mut Vec<(Range<usize>, Shape)>, leaves: &mut Vec<usize>, start: &mut Option<usize>, end: usize) {
+        if let Some(from) = start.take() {
+            segments.push((from..end, Shape::Quote(std::mem::take(leaves))));
+        }
+    }
+    let mut segments = Vec::new();
+    let mut leaves = Vec::new();
+    let (mut start, mut end) = (None::<usize>, 0);
+    for child in &quote.children {
+        let Some(at) = child.position() else { continue };
+        let range = at.start.offset..at.end.offset;
+        match child {
+            Node::Paragraph(p) => match quote_para_leaf(source, p) {
+                Some(leaf) => {
+                    page.leaves.push(leaf);
+                    if start.is_none() {
+                        start = Some(range.start);
+                    }
+                    end = range.end;
+                    leaves.push(page.leaves.len() - 1);
+                }
+                None => {
+                    flush(&mut segments, &mut leaves, &mut start, end);
+                    segments.push((range, Shape::Other));
+                }
+            },
+            Node::List(list) => {
+                flush(&mut segments, &mut leaves, &mut start, end);
+                let mark = page.leaves.len();
+                let mut rows = Vec::new();
+                if list_rows(page, source, list, 0, Some((0, false)), &mut rows).is_some() && !rows.is_empty() {
+                    segments.push((range, Shape::List(rows)));
+                } else {
+                    page.leaves.truncate(mark);
+                    let mut inner = list_item_segments(page, source, list, 0, Some((0, false)));
+                    if inner.is_empty() {
+                        inner.push((range, Shape::Other));
+                    }
+                    segments.extend(inner);
+                }
+            }
+            Node::Code(code) => {
+                flush(&mut segments, &mut leaves, &mut start, end);
+                match code_leaf(source, code) {
+                    Some(leaf) => {
+                        page.leaves.push(leaf);
+                        let leaf = page.leaves.len() - 1;
+                        segments.push((
+                            range,
+                            Shape::List(vec![Row { leaf, depth: 0, marker: Marker::Nothing, quote: Some((0, false)) }]),
+                        ));
+                    }
+                    None => segments.push((range, Shape::Other)),
+                }
+            }
+            _ => {
+                flush(&mut segments, &mut leaves, &mut start, end);
+                segments.push((range, Shape::Other));
+            }
+        }
+    }
+    flush(&mut segments, &mut leaves, &mut start, end);
+    segments
 }
 
 struct ItemLeaf {
@@ -810,6 +1255,154 @@ mod tests {
             let started = std::time::Instant::now();
             let page = Page::read(&source);
             eprintln!("{kb} KB: {} blocks, {} leaves, read in {:?}", page.blocks.len(), page.leaves.len(), started.elapsed());
+        }
+    }
+
+    #[test]
+    fn unsupported_parts_fall_back_on_their_own() {
+        // A rule inside one list item: that item is drawn whole, the
+        // items either side stay rows, and ordered numbers keep counting.
+        let page = Page::read("1. one\n\n2. two\n\n   ---\n\n3. three\n");
+        assert!(matches!(page.blocks[0].1, Shape::List(_)));
+        assert!(matches!(page.blocks[1].1, Shape::Other));
+        assert!(matches!(page.blocks[2].1, Shape::List(_)));
+        let texts: Vec<_> = page.leaves.iter().map(|l| l.flow.text.as_str()).collect();
+        assert_eq!(texts, ["one", "three"]);
+        let Shape::List(rows) = &page.blocks[2].1 else { panic!("{:?}", page.blocks[2].1) };
+        assert!(matches!(rows[0].marker, Marker::Number(3)), "{:?}", rows[0].marker);
+        // A heading in a quote: the heading is drawn whole, the quote's
+        // text stays a quote.
+        let page = Page::read("> # Head\n> text\n");
+        assert!(matches!(page.blocks[0].1, Shape::Other));
+        assert!(matches!(page.blocks[1].1, Shape::Quote(_)));
+        assert_eq!(page.leaves[0].flow.text, "text");
+        // A footnote of two paragraphs: the first under its number, the
+        // second as its own line.
+        let page = Page::read("Mark.[^1]\n\n[^1]: First.\n\n    Second para.\n");
+        assert!(matches!(page.blocks[1].1, Shape::Note { .. }));
+        assert!(matches!(page.blocks[2].1, Shape::Text(_)));
+        assert_eq!(page.leaves[2].flow.text, "Second para.");
+        // A definition is not a block on the page.
+        let page = Page::read("Body.\n\n[gfm]: https://example.com\n");
+        assert_eq!(page.blocks.len(), 1);
+        assert!(matches!(page.blocks[0].1, Shape::Text(_)));
+        // Blocks never overlap, wherever they fell back.
+        for source in [
+            "1. one\n\n2. two\n\n   ---\n\n3. three\n",
+            "> # Head\n> text\n",
+            "Mark.[^1]\n\n[^1]: First.\n\n    Second para.\n",
+        ] {
+            let page = Page::read(source);
+            let mut previous = 0;
+            for (range, _) in &page.blocks {
+                assert!(previous <= range.start && range.start <= range.end && range.end <= source.len(), "{range:?}");
+                previous = range.end;
+            }
+        }
+    }
+
+    #[test]
+    fn definition_and_fence_edits_require_full_context() {
+        for (before, after) in [
+            ("See [it][a]\n\nHello\n\nMore\n\n[a]: old", "See [it][a]\n\nHello\n\nMore\n\n[a]: new"),
+            ("``\n\nx\n\ny\n\nz", "```\n\nx\n\ny\n\nz"),
+            ("~~\n\nx\n\ny\n\nz", "~~~\n\nx\n\ny\n\nz"),
+            ("$\n\nx\n\ny\n\nz", "$$\n\nx\n\ny\n\nz"),
+        ] {
+            assert!(!Page::read(before).update_incremental(before, after));
+            assert!(!Page::read(after).update_incremental(after, before));
+        }
+    }
+
+    #[test]
+    fn incremental_edits_at_unicode_block_ends() {
+        for (old, new) in [("a", "aé"), ("你好", "你"), ("A👩‍💻", "A👩‍"), ("- item", "- item🙂")] {
+            let mut page = Page::read(old);
+            assert!(page.update_incremental(old, new));
+            let full = Page::read(new);
+            assert_eq!(page.blocks[0].0, full.blocks[0].0);
+            assert_eq!(page.leaves[0].flow.text, full.leaves[0].flow.text);
+        }
+    }
+
+    #[test]
+    fn incremental_reads_match_whole_reads() {
+        fn range_same(a: &Range<usize>, b: &Range<usize>, source: &str) -> bool {
+            // Ranges may differ only by trailing newlines (a fragment
+            // read ends its blocks a line earlier or later).
+            let trim = |mut end: usize| {
+                end = end.min(source.len());
+                while end > 0 && source.as_bytes()[end - 1] == b'\n' {
+                    end -= 1;
+                }
+                end
+            };
+            a.start == b.start && trim(a.end) == trim(b.end)
+        }
+        fn kind_same(a: &Kind, b: &Kind, source: &str) -> bool {
+            match (a, b) {
+                (Kind::Text { block: x }, Kind::Text { block: y }) => range_same(x, y, source),
+                (Kind::Item(x), Kind::Item(y)) => {
+                    x.line_start == y.line_start
+                        && range_same(&x.prefix, &y.prefix, source)
+                        && x.checkbox == y.checkbox
+                        && x.next_prefix == y.next_prefix
+                        && x.indent == y.indent
+                        && range_same(&x.range, &y.range, source)
+                }
+                (Kind::Quote { lead: x }, Kind::Quote { lead: y }) => x == y,
+                (Kind::Code { lang: x, lead: y }, Kind::Code { lang: z, lead: w }) => x == z && y == w,
+                (Kind::Cell { row: x, col: y }, Kind::Cell { row: z, col: w }) => x == z && y == w,
+                _ => false,
+            }
+        }
+        fn same(a: &Page, b: &Page, source: &str) -> bool {
+            a.blocks.len() == b.blocks.len()
+                && a.blocks.iter().zip(&b.blocks).all(|((ra, sa), (rb, sb))| {
+                    range_same(ra, rb, source) && format!("{sa:?}") == format!("{sb:?}")
+                })
+                && a.leaves.len() == b.leaves.len()
+                && a.leaves.iter().zip(&b.leaves).all(|(x, y)| {
+                    x.span == y.span && x.flow.text == y.flow.text && kind_same(&x.kind, &y.kind, source)
+                })
+        }
+        let mut source = "# Title\n\nFirst para with a [link][gfm] and a note.[^1] More text here.\n\n- [ ] task one\n- item two\n\n> a quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nlet x = 1;\n```\n\nLast para to edit in.\n\n[gfm]: https://example.com\n\n[^1]: The footnote text.\n".to_string();
+        let mut page = Page::read(&source);
+        // (replace range in the text, replacement)
+        let edits: Vec<(Range<usize>, &str)> = vec![
+            (source.find("More text").unwrap()..source.find("More text").unwrap(), "some "),
+            (source.find("item two").unwrap() + 4..source.find("item two").unwrap() + 4, "X"),
+            (source.find("a quote").unwrap()..source.find("a quote").unwrap() + 1, "A"),
+            (source.find("| 2 |").unwrap() + 2..source.find("| 2 |").unwrap() + 3, "7"),
+            (source.find("let x").unwrap() + 6..source.find("let x").unwrap() + 7, "2"),
+            (source.find("Last para").unwrap()..source.find("Last para").unwrap(), "Inserted before. "),
+        ];
+        for (range, text) in edits {
+            let old = source.clone();
+            source.replace_range(range.clone(), text);
+            assert!(page.update_incremental(&old, &source), "incremental refused {range:?} {text:?}");
+            let whole = Page::read(&source);
+            assert!(same(&page, &whole, &source), "edits diverged at {range:?} {text:?}:\n{source}");
+        }
+        // A reference link and a footnote number survive edits elsewhere.
+        let linked = page.leaves.iter().find(|l| l.flow.text.contains("link")).unwrap();
+        assert!(linked.flow.link_at(linked.flow.text.find("link").unwrap()).is_some());
+        let noted = page.leaves.iter().find(|l| l.flow.text.contains("note.")).unwrap();
+        assert!(noted.flow.text.contains('¹'));
+        // Splitting and joining blocks (still one stretch at a time).
+        for step in 0..2 {
+            let at = if step == 0 {
+                source.find("Last para").unwrap()
+            } else {
+                source.find("New para.\n\n").unwrap()
+            };
+            let range = if step == 0 { at..at } else { at..at + 11 };
+            let text = if step == 0 { "New para.\n\n" } else { "" };
+            let old = source.clone();
+            source.replace_range(range.clone(), text);
+            assert!(page.update_incremental(&old, &source), "split/join refused {range:?}");
+            let whole = Page::read(&source);
+            assert!(same(&page, &whole, &source), "split/join diverged:\n{source}");
         }
     }
 

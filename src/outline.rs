@@ -370,15 +370,12 @@ mod ui_tests {
         let source = (0..80)
             .map(|i| format!("## Section {i}\n\nParagraph for section {i}.\n\n"))
             .collect::<String>();
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(w, cx);
-                    app.add_document(None, source, None, w, cx);
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |w, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(w, cx);
+                app.add_document(None, source, None, w, cx);
+                app
             })
-            .unwrap()
         });
         for _ in 0..2 {
             cx.update_window(handle, |_, w, cx| {

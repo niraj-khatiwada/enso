@@ -1,5 +1,22 @@
 # Changelog
 
+### 1.4.0 (unreleased)
+
+- Migrated the desktop app to GPUI Fast 0.1.22 and GPUI Kit 0.13.0. Files opened during startup wait for their workspace window.
+- Dragging a selection across blank lines after a list keeps the text in place and the pointer steady.
+- Clearing a paragraph in View keeps the caret on that row, including when deleting a word or a line above empty rows. Dragging can start or end on empty lines, and selected line breaks are highlighted and copied.
+- View, Edit and Split carry the caret and selection across mode changes. Arrow keys remember the column through short lines and keep the caret visible.
+- Paste respects empty paragraphs and code fences. Shift+Enter replaces selections and keeps table cells and code intact.
+- Whole-note selection includes headings, tables and trailing blank lines. Deleting an emoji removes the full character. Input methods can update a composition in place.
+- Completed tasks show a strikethrough in View. The formatting submenu opens beside its parent when space permits.
+- Sidebar folders expand or collapse on every click, even in quick succession. Double-click a file to rename it. Enter confirms a rename without starting one. Right-click → Rename and F2 work for both files and folders.
+- Fixed crashes when editing Unicode text at the end of a block and opening wiki links containing a percent sign before non-ASCII text.
+- Deleting across formatted paragraphs preserves unselected text. Deleting escaped punctuation removes its escape as well.
+- Table edits keep rows separate even when the Markdown omits trailing pipes. Tab in a code block replaces the selection at its original position.
+- Confirming an unchanged link preserves the original Markdown and encoded URL.
+- Switching between View and Edit starts a new undo step. Home and End clear the previous selection.
+- Live Preview refreshes the whole note when edits change link definitions or code and math fences.
+
 ### 1.3.0
 
 Features:

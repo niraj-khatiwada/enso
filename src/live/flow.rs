@@ -105,8 +105,9 @@ pub struct Flow {
     pub colors: Vec<(Range<usize>, gpui_kit::Hsla)>,
 }
 
-/// The drawn form of the block at `range` of `source`, or `None` when it holds
-/// something this editor doesn't draw yet (it's then edited as its Markdown).
+/// The drawn form of the block at `range` of `source`. Inline runs this
+/// editor doesn't draw are drawn as one unit from their text, so the
+/// rest of the line stays editable around them.
 #[cfg(test)]
 pub fn flow(source: &str, range: Range<usize>) -> Option<Flow> {
     let block = &source[range.clone()];
@@ -166,6 +167,36 @@ pub fn with_definitions<R>(
     DEFINITIONS.with(|d| d.borrow_mut().clear());
     FOOTNOTES.with(|d| d.borrow_mut().clear());
     result
+}
+
+/// The plain text `nodes` read as, tags and marks gone: what an inline
+/// node this editor doesn't draw is drawn as (one unit, from its text).
+fn flatten(nodes: &[Node]) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        match node {
+            Node::Text(text) => out.push_str(&text.value),
+            Node::InlineCode(code) => out.push_str(&code.value),
+            Node::Break(_) => out.push('\n'),
+            Node::FootnoteReference(note) => {
+                out.push_str(&footnote_number(&note.identifier, note.label.as_deref()))
+            }
+            Node::InlineMath(math) => out.push_str(&tex_text(&math.value)),
+            Node::Image(image) => out.push_str(&image.alt),
+            Node::ImageReference(image) => out.push_str(&image.alt),
+            Node::Html(html) => {
+                if inline_tag(&html.value).is_some_and(|(closing, name, _)| !closing && name == "br") {
+                    out.push('\n');
+                }
+            }
+            other => {
+                if let Some(children) = other.children() {
+                    out.push_str(&flatten(children));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A footnote's number as drawn: its order in the note, else its label.
@@ -294,19 +325,30 @@ fn walk(block: &str, base: usize, nodes: &[Node], mark: TextMark, flow: &mut Flo
     while index < nodes.len() {
         let node = &nodes[index];
         index += 1;
-        let position = node.position()?;
+        // A node with no place in the note can't be drawn or typed in:
+        // leave it out and keep the rest of the line editable.
+        let Some(position) = node.position() else { continue };
         let at = position.start.offset..position.end.offset;
         match node {
             // Inline HTML: a break, or formatting from its tag to the
             // matching closing tag, the tags hidden like `**`.
             Node::Html(html) => {
-                let (closing, name, attrs) = inline_tag(&html.value)?;
+                let whole = base + at.start..base + at.end;
+                let Some((closing, name, attrs)) = inline_tag(&html.value) else {
+                    // A comment or other markup: shown as written, one unit.
+                    push_atom(flow, &html.value, whole, mark.clone());
+                    continue;
+                };
                 if closing {
-                    return None;
+                    push_atom(flow, &html.value, whole, mark.clone());
+                    continue;
                 }
                 // `<img src="…" width="…">` in the text: the image, at its size.
                 if name == "img" {
-                    let url = attribute(&attrs, "src")?;
+                    let Some(url) = attribute(&attrs, "src") else {
+                        push_atom(flow, &html.value, whole, mark.clone());
+                        continue;
+                    };
                     let start = flow.text.len();
                     push_atom(flow, "\u{FFFC}", base + at.start..base + at.end, TextMark::default());
                     flow.images.push(InlineImage {
@@ -325,24 +367,58 @@ fn walk(block: &str, base: usize, nodes: &[Node], mark: TextMark, flow: &mut Flo
                     flow.chars.push(Char { shown: start..start + 1, source: base + at.start..base + at.end });
                     continue;
                 }
-                // A text colour (`<span style="color">`, `<font color>`), or
-                // formatting.
+                // A text colour (`<span style="color">`, `<font color>`),
+                // a link, or formatting.
                 let color = text_color(&name, &attrs);
-                let tag_mark = match color {
-                    Some(_) => TextMark::default(),
-                    None => html_mark(&name, &attrs)?,
+                let href = (name == "a").then(|| attribute(&attrs, "href")).flatten();
+                let tag_mark = match (&color, &href) {
+                    (Some(_), _) => TextMark::default(),
+                    (_, Some(url)) => TextMark {
+                        link: Some(LinkMark {
+                            url: url.clone().into(),
+                            identifier: None,
+                            title: attribute(&attrs, "title").map(Into::into),
+                        }),
+                        ..Default::default()
+                    },
+                    _ => html_mark(&name, &attrs).unwrap_or_default(),
                 };
-                let close = matching_close(nodes, index - 1, &name)?;
-                let close_at = nodes[close].position()?;
+                let known = color.is_some() || href.is_some() || html_mark(&name, &attrs).is_some();
+                let close = matching_close(nodes, index - 1, &name);
+                let close_pos = close.and_then(|c| nodes[c].position());
+                if !known || close_pos.is_none() {
+                    // HTML this editor doesn't draw (a `<sub>`, a classed
+                    // `<span>`...): its text as one unit, the tags staying
+                    // in the Markdown, so the rest of the line stays editable.
+                    let (drawn, end) = match close_pos {
+                        Some(cp) => {
+                            let drawn = flatten(&nodes[index..close.unwrap()]);
+                            let drawn = if drawn.is_empty() {
+                                block[at.start..cp.end.offset].to_string()
+                            } else {
+                                drawn
+                            };
+                            (drawn, cp.end.offset)
+                        }
+                        None => (html.value.clone(), at.end),
+                    };
+                    push_atom(flow, &drawn, base + at.start..base + end, mark.clone());
+                    if let Some(c) = close {
+                        index = c + 1;
+                    }
+                    continue;
+                }
+                let close = close.unwrap();
+                let close_at = close_pos.unwrap();
                 let mut inner_mark = mark.clone();
                 inner_mark.merge(tag_mark);
                 let start = flow.text.len();
-                walk(block, base, &nodes[index..close], inner_mark, flow)?;
+                let _ = walk(block, base, &nodes[index..close], inner_mark, flow);
                 if let Some(color) = color {
                     flow.colors.push((start..flow.text.len(), color));
                 }
                 flow.wrappers.push(Wrapper {
-                    kind: Wrap::Html,
+                    kind: if href.is_some() { Wrap::Link } else { Wrap::Html },
                     shown: start..flow.text.len(),
                     source: base + at.start..base + close_at.end.offset,
                     open: block[at.clone()].to_string(),
@@ -350,25 +426,52 @@ fn walk(block: &str, base: usize, nodes: &[Node], mark: TextMark, flow: &mut Flo
                 });
                 index = close + 1;
             }
-            // `[text][id]`: a link to its definition's address.
+            // `[text][id]`: a link to its definition's address. Without a
+            // definition this editor can find, its text as one unit.
             Node::LinkReference(reference) => {
-                let url = DEFINITIONS.with(|d| d.borrow().get(&reference.identifier.to_lowercase()).cloned())?;
+                let url = DEFINITIONS.with(|d| d.borrow().get(&reference.identifier.to_lowercase()).cloned());
                 let children = &reference.children;
-                let mut inner_mark = mark.clone();
-                inner_mark.link = Some(LinkMark { url: url.into(), identifier: None, title: None });
-                let start = flow.text.len();
-                walk(block, base, children, inner_mark, flow)?;
-                let inner = children.first().and_then(|c| c.position()).map(|p| p.start.offset)?
-                    ..children.last().and_then(|c| c.position()).map(|p| p.end.offset)?;
-                flow.wrappers.push(Wrapper {
-                    kind: Wrap::Link,
-                    shown: start..flow.text.len(),
-                    source: base + at.start..base + at.end,
-                    open: block[at.start..inner.start].to_string(),
-                    close: block[inner.end..at.end].to_string(),
-                });
+                let inner = (|| {
+                    Some(
+                        children.first()?.position()?.start.offset
+                            ..children.last()?.position()?.end.offset,
+                    )
+                })();
+                match (url, inner) {
+                    (Some(url), Some(inner)) => {
+                        let mut inner_mark = mark.clone();
+                        inner_mark.link = Some(LinkMark { url: url.into(), identifier: None, title: None });
+                        let start = flow.text.len();
+                        let _ = walk(block, base, children, inner_mark, flow);
+                        flow.wrappers.push(Wrapper {
+                            kind: Wrap::Link,
+                            shown: start..flow.text.len(),
+                            source: base + at.start..base + at.end,
+                            open: block[at.start..inner.start].to_string(),
+                            close: block[inner.end..at.end].to_string(),
+                        });
+                    }
+                    _ => {
+                        let drawn = flatten(children);
+                        let drawn = if drawn.is_empty() {
+                            block[at.clone()].to_string()
+                        } else {
+                            drawn
+                        };
+                        push_atom(flow, &drawn, base + at.start..base + at.end, mark.clone());
+                    }
+                }
             }
-            Node::Text(text) => push_text(block, base, at, &text.value, &mark, flow)?,
+            Node::Text(text) => {
+                let snapshot = (flow.text.len(), flow.chars.len(), flow.marks.len(), flow.wrappers.len());
+                if push_text(block, base, at.clone(), &text.value, &mark, flow).is_none() {
+                    flow.text.truncate(snapshot.0);
+                    flow.chars.truncate(snapshot.1);
+                    flow.marks.truncate(snapshot.2);
+                    flow.wrappers.truncate(snapshot.3);
+                    push_atom(flow, &text.value, base + at.start..base + at.end, mark.clone());
+                }
+            }
             Node::InlineCode(code) => {
                 let ticks = block[at.clone()].chars().take_while(|c| *c == '`').count();
                 let inner = at.start + ticks..at.end - ticks;
@@ -382,7 +485,15 @@ fn walk(block: &str, base: usize, nodes: &[Node], mark: TextMark, flow: &mut Flo
                 let start = flow.text.len();
                 let mut code_mark = mark.clone();
                 code_mark.code = true;
-                push_text(block, base, inner.clone(), &code.value, &code_mark, flow)?;
+                let snapshot = (flow.text.len(), flow.chars.len(), flow.marks.len(), flow.wrappers.len());
+                if push_text(block, base, inner.clone(), &code.value, &code_mark, flow).is_none() {
+                    flow.text.truncate(snapshot.0);
+                    flow.chars.truncate(snapshot.1);
+                    flow.marks.truncate(snapshot.2);
+                    flow.wrappers.truncate(snapshot.3);
+                    push_atom(flow, &code.value, base + at.start..base + at.end, code_mark.clone());
+                    continue;
+                }
                 flow.wrappers.push(Wrapper {
                     kind: Wrap::Code,
                     shown: start..flow.text.len(),
@@ -392,7 +503,10 @@ fn walk(block: &str, base: usize, nodes: &[Node], mark: TextMark, flow: &mut Flo
                 });
             }
             Node::Strong(_) | Node::Emphasis(_) | Node::Delete(_) | Node::Link(_) => {
-                let children = node.children()?;
+                let Some(children) = node.children() else {
+                    push_atom(flow, &block[at.clone()], base + at.start..base + at.end, mark.clone());
+                    continue;
+                };
                 let mut inner_mark = mark.clone();
                 match node {
                     Node::Strong(_) => inner_mark.bold = true,
@@ -408,9 +522,25 @@ fn walk(block: &str, base: usize, nodes: &[Node], mark: TextMark, flow: &mut Flo
                     _ => {}
                 }
                 let start = flow.text.len();
-                walk(block, base, children, inner_mark, flow)?;
-                let inner = children.first().and_then(|c| c.position()).map(|p| p.start.offset)?
-                    ..children.last().and_then(|c| c.position()).map(|p| p.end.offset)?;
+                let snapshot = (flow.chars.len(), flow.marks.len(), flow.wrappers.len());
+                let _ = walk(block, base, children, inner_mark, flow);
+                let Some(inner) = (|| {
+                    Some(
+                        children.first()?.position()?.start.offset
+                            ..children.last()?.position()?.end.offset,
+                    )
+                })() else {
+                    // Nothing drawn of its own (an empty `[](url)`): its
+                    // Markdown as one unit, where the walk just left it
+                    // (nothing, for an empty run).
+                    flow.text.truncate(start);
+                    flow.chars.truncate(snapshot.0);
+                    flow.marks.truncate(snapshot.1);
+                    flow.wrappers.truncate(snapshot.2);
+                    let drawn = block[at.clone()].to_string();
+                    push_atom(flow, &drawn, base + at.start..base + at.end, mark.clone());
+                    continue;
+                };
                 flow.wrappers.push(Wrapper {
                     kind: match node {
                         Node::Strong(_) => Wrap::Strong,
@@ -458,8 +588,42 @@ fn walk(block: &str, base: usize, nodes: &[Node], mark: TextMark, flow: &mut Flo
                     height: None,
                 });
             }
-            // Anything else: not drawn by this editor yet.
-            _ => return None,
+            // `![alt][id]`: the image its definition names, drawn as one
+            // unit; without one, its alt text as one unit.
+            Node::ImageReference(image) => {
+                match DEFINITIONS.with(|d| d.borrow().get(&image.identifier.to_lowercase()).cloned()) {
+                    Some(url) => {
+                        let start = flow.text.len();
+                        push_atom(flow, "\u{FFFC}", base + at.start..base + at.end, TextMark::default());
+                        flow.images.push(InlineImage {
+                            shown: start..flow.text.len(),
+                            source: base + at.start..base + at.end,
+                            url,
+                            alt: image.alt.clone(),
+                            width: None,
+                            height: None,
+                        });
+                    }
+                    None => {
+                        let drawn = if image.alt.is_empty() {
+                            block[at.clone()].to_string()
+                        } else {
+                            image.alt.clone()
+                        };
+                        push_atom(flow, &drawn, base + at.start..base + at.end, mark.clone());
+                    }
+                }
+            }
+            // Anything else: drawn as one unit from its text, so the
+            // rest of the line stays editable around it.
+            _ => {
+                let drawn = node
+                    .children()
+                    .map(|c| flatten(c))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| block[at.clone()].to_string());
+                push_atom(flow, &drawn, base + at.start..base + at.end, mark.clone());
+            }
         }
     }
     Some(())
@@ -485,8 +649,9 @@ fn html_mark(name: &str, attrs: &str) -> Option<TextMark> {
     match name {
         "strong" | "b" => mark.bold = true,
         "em" | "i" => mark.italic = true,
-        "u" => mark.underline = true,
+        "u" | "ins" => mark.underline = true,
         "s" | "del" | "strike" => mark.strikethrough = true,
+        "code" => mark.code = true,
         "mark" => mark.highlight = Some(mark_color(attrs)),
         _ => return None,
     }
@@ -622,6 +787,125 @@ fn decode_entity(entity: &str) -> Option<char> {
         "deg" => '°',
         "middot" => '·',
         "bull" => '•',
+        "sect" => '§',
+        "para" => '¶',
+        "iexcl" => '¡',
+        "iquest" => '¿',
+        "cent" => '¢',
+        "pound" => '£',
+        "yen" => '¥',
+        "euro" => '€',
+        "curren" => '¤',
+        "brvbar" => '¦',
+        "uml" => '¨',
+        "ordf" => 'ª',
+        "ordm" => 'º',
+        "laquo" => '«',
+        "raquo" => '»',
+        "plusmn" => '±',
+        "sup1" => '¹',
+        "sup2" => '²',
+        "sup3" => '³',
+        "frac14" => '¼',
+        "frac12" => '½',
+        "frac34" => '¾',
+        "micro" => 'µ',
+        "cedil" => '¸',
+        "acute" => '´',
+        "macr" => '¯',
+        "shy" => '\u{ad}',
+        "lsquo" => '‘',
+        "rsquo" => '’',
+        "sbquo" => '‚',
+        "ldquo" => '“',
+        "rdquo" => '”',
+        "bdquo" => '„',
+        "dagger" => '†',
+        "Dagger" => '‡',
+        "permil" => '‰',
+        "lsaquo" => '‹',
+        "rsaquo" => '›',
+        "prime" => '′',
+        "Prime" => '″',
+        "oline" => '‾',
+        "frasl" => '⁄',
+        "minus" => '−',
+        "lowast" => '∗',
+        "radic" => '√',
+        "prop" => '∝',
+        "ang" => '∠',
+        "and" => '∧',
+        "or" => '∨',
+        "cap" => '∩',
+        "cup" => '∪',
+        "there4" => '∴',
+        "cong" => '≅',
+        "asymp" => '≈',
+        "sub" => '⊂',
+        "sup" => '⊃',
+        "nsub" => '⊄',
+        "sube" => '⊆',
+        "supe" => '⊇',
+        "oplus" => '⊕',
+        "otimes" => '⊗',
+        "perp" => '⊥',
+        "sdot" => '⋅',
+        "alpha" => 'α',
+        "beta" => 'β',
+        "gamma" => 'γ',
+        "delta" => 'δ',
+        "epsilon" => 'ε',
+        "zeta" => 'ζ',
+        "eta" => 'η',
+        "theta" => 'θ',
+        "iota" => 'ι',
+        "kappa" => 'κ',
+        "lambda" => 'λ',
+        "mu" => 'μ',
+        "nu" => 'ν',
+        "xi" => 'ξ',
+        "omicron" => 'ο',
+        "pi" => 'π',
+        "rho" => 'ρ',
+        "sigmaf" => 'ς',
+        "sigma" => 'σ',
+        "tau" => 'τ',
+        "upsilon" => 'υ',
+        "phi" => 'φ',
+        "chi" => 'χ',
+        "psi" => 'ψ',
+        "omega" => 'ω',
+        "thetasym" => 'ϑ',
+        "upsih" => 'ϒ',
+        "piv" => 'ϖ',
+        "Alpha" => 'Α',
+        "Beta" => 'Β',
+        "Gamma" => 'Γ',
+        "Delta" => 'Δ',
+        "Epsilon" => 'Ε',
+        "Zeta" => 'Ζ',
+        "Eta" => 'Η',
+        "Theta" => 'Θ',
+        "Iota" => 'Ι',
+        "Kappa" => 'Κ',
+        "Lambda" => 'Λ',
+        "Mu" => 'Μ',
+        "Nu" => 'Ν',
+        "Xi" => 'Ξ',
+        "Omicron" => 'Ο',
+        "Pi" => 'Π',
+        "Rho" => 'Ρ',
+        "Sigma" => 'Σ',
+        "Tau" => 'Τ',
+        "Upsilon" => 'Υ',
+        "Phi" => 'Φ',
+        "Chi" => 'Χ',
+        "Psi" => 'Ψ',
+        "Omega" => 'Ω',
+        "alefsym" => 'ℵ',
+        "weierp" => '℘',
+        "image" => 'ℑ',
+        "real" => 'ℜ',
         _ => return None,
     })
 }
@@ -644,24 +928,32 @@ fn push_text(block: &str, base: usize, at: Range<usize>, value: &str, mark: &Tex
             (i, s) = source.next()?;
         }
         after_break = c == '\n';
+        let source_start = i;
         if s == '\\' && c != '\\' {
             (i, s) = source.next()?;
         }
         let mut len = s.len_utf8();
         // An entity (`&amp;`): one drawn character for all of it.
         let entity = (s == '&')
-            .then(|| raw[i..].find(';').filter(|n| *n <= 10))
+            .then(|| raw[i..].find(';').filter(|n| *n <= 32))
             .flatten()
-            .filter(|semi| decode_entity(&raw[i..=i + semi]) == Some(c));
+            .filter(|semi| {
+                let ent = &raw[i..=i + semi];
+                // A reference the parser decoded (to this very character)
+                // is one drawn letter for all of it, named here or not.
+                // One it left as text starts with a drawn `&`: not this.
+                decode_entity(ent) == Some(c)
+                    || (c != '&' && ent[1..*semi].chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '#'))
+            });
         if let Some(semi) = entity {
             while source.peek().is_some_and(|(j, _)| *j <= i + semi) {
                 source.next();
             }
             len = semi + 1;
-        } else if s != c {
-            return None;
         }
-        let char_source = base + at.start + i..base + at.start + i + len;
+        // Otherwise the drawn letter maps to this source letter, whatever
+        // it is: the line stays editable around it.
+        let char_source = base + at.start + source_start..base + at.start + i + len;
         // A wiki link shows only its label: its brackets and target are hidden.
         let wiki = wikis.iter().position(|w| w.full.contains(&vi));
         if let Some(w) = wiki {
@@ -799,6 +1091,29 @@ impl Flow {
         flow
     }
 
+    /// Move every source range by `delta` (an edit before this text
+    /// changed its length): drawn ranges and marks stay as they are.
+    pub fn shift_source(&mut self, delta: isize) {
+        let shift = |at: usize| (at as isize + delta).max(0) as usize;
+        for c in &mut self.chars {
+            c.source.start = shift(c.source.start);
+            c.source.end = shift(c.source.end);
+        }
+        for w in &mut self.wrappers {
+            w.source.start = shift(w.source.start);
+            w.source.end = shift(w.source.end);
+        }
+        for (_, source, _) in &mut self.maths {
+            source.start = shift(source.start);
+            source.end = shift(source.end);
+        }
+        for image in &mut self.images {
+            image.source.start = shift(image.source.start);
+            image.source.end = shift(image.source.end);
+        }
+        self.empty_at = shift(self.empty_at);
+    }
+
     /// Spaces typed after the text, up to the line's end: Markdown drops them
     /// from what it shows, but they're there until more is typed, so they're
     /// drawn and the caret moves past them. Returns where the text now ends.
@@ -859,11 +1174,26 @@ impl Flow {
     /// The next place the caret can stop after (or before) drawn position
     /// `at`: a letter on, or past a whole unit such as inline math.
     pub fn step(&self, at: usize, forward: bool) -> usize {
+        use unicode_segmentation::UnicodeSegmentation;
         if forward {
-            self.chars.iter().find(|c| c.shown.end > at).map_or(self.text.len(), |c| c.shown.end)
+            let edge = self.text[at..].graphemes(true).next().map_or(at, |g| at + g.len());
+            self.chars.iter().find(|c| c.shown.end >= edge).map_or(self.text.len(), |c| c.shown.end)
         } else {
-            self.chars.iter().rev().find(|c| c.shown.start < at).map_or(0, |c| c.shown.start)
+            let edge = self.text[..at].grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
+            self.chars.iter().rev().find(|c| c.shown.start <= edge).map_or(0, |c| c.shown.start)
         }
+    }
+
+    /// Join matching outer marks when a deletion leaves text on both sides.
+    pub(super) fn join_marks(&self, right: &Self, from: usize, to: usize) -> Vec<Range<usize>> {
+        let mut left: Vec<_> = self.wrappers.iter().filter(|w| w.shown.start < from && w.shown.end == self.text.len()).collect();
+        let mut right: Vec<_> = right.wrappers.iter().filter(|w| w.shown.start == 0 && w.shown.end > to).collect();
+        left.sort_by_key(|w| w.source.start);
+        right.sort_by_key(|w| w.source.start);
+        left.into_iter().zip(right)
+            .take_while(|(a, b)| a.kind == b.kind && a.open == b.open && a.close == b.close)
+            .flat_map(|(a, b)| [a.source.end - a.close.len()..a.source.end, b.source.start..b.source.start + b.open.len()])
+            .collect()
     }
 
     /// The inline math at (or just before) drawn position `at`: its Markdown
@@ -885,15 +1215,15 @@ impl Flow {
 
     /// The Markdown to remove for the drawn character just before `at`: the
     /// character, or the whole marked run it was the last of.
+    #[cfg(test)]
     pub fn delete_before(&self, at: usize) -> Option<Range<usize>> {
-        let c = self.chars.iter().rev().find(|c| c.shown.end <= at)?;
-        Some(self.whole_wrapper(c).unwrap_or(c.source.clone()))
+        self.delete_shown(self.step(at, false)..at).pop()
     }
 
     /// The same, for the character just after `at`.
+    #[cfg(test)]
     pub fn delete_after(&self, at: usize) -> Option<Range<usize>> {
-        let c = self.chars.iter().find(|c| c.shown.start >= at)?;
-        Some(self.whole_wrapper(c).unwrap_or(c.source.clone()))
+        self.delete_shown(at..self.step(at, true)).pop()
     }
 
     /// The Markdown to remove for drawn text `shown`: each character's bytes,
@@ -912,6 +1242,13 @@ impl Flow {
                 ranges.push(c.source.clone());
             }
         }
+        Self::merge_deletions(ranges)
+    }
+
+    /// Overlapping Markdown delimiters must only be removed once. Return
+    /// rightmost ranges first so the remaining offsets stay valid.
+    pub(super) fn merge_deletions(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+        ranges.retain(|r| !r.is_empty());
         ranges.sort_by_key(|r| r.start);
         let mut merged: Vec<Range<usize>> = Vec::new();
         for r in ranges {
@@ -1057,7 +1394,7 @@ impl Flow {
             .wrappers
             .iter()
             .filter(|w| matches!(w.kind, Wrap::Link | Wrap::Wiki) && w.shown.start <= at && at <= w.shown.end && !w.shown.is_empty())
-            .min_by_key(|w| w.source.len())?;
+            .min_by_key(|w| (w.shown.end == at, w.source.len()))?;
         let url = self
             .marks
             .iter()
@@ -1139,14 +1476,6 @@ impl Flow {
         end
     }
 
-    fn whole_wrapper(&self, c: &Char) -> Option<Range<usize>> {
-        self.wrappers
-            .iter()
-            .filter(|w| w.shown == c.shown)
-            .map(|w| w.source.clone())
-            .max_by_key(|r| r.len())
-    }
-
     /// The Markdown that splits the block at drawn position `at` into two
     /// paragraphs: where it goes, and the text (closing and reopening any
     /// marks around it).
@@ -1185,6 +1514,13 @@ mod tests {
 
     fn of(source: &str) -> Flow {
         flow(source, 0..source.trim_end().len()).unwrap()
+    }
+
+    #[test]
+    fn caret_prefers_the_link_starting_at_a_shared_edge() {
+        let f = of("[a](x)[b](long)");
+        assert_eq!(f.link_at(1).unwrap().url, "long");
+        assert_eq!(f.link_at(2).unwrap().url, "long");
     }
 
     #[test]
@@ -1345,9 +1681,12 @@ mod tests {
         assert_eq!(f.colors[1].0, 10..14);
         let (open, close, color) = f.color_over(3..3).unwrap();
         assert_eq!((&source[open], &source[close], color), ("<span style=\"color: #d44c47\">", "</span>", red));
-        // A span with no colour is HTML this editor doesn't draw.
+        // A span with no colour is HTML this editor doesn't draw: its
+        // text as one unit, so the line around it stays editable.
         let plain = "a <span class=\"x\">b</span>";
-        assert!(flow(plain, 0..plain.len()).is_none());
+        let f = of(plain);
+        assert_eq!(f.text, "a b");
+        assert_eq!(&plain[f.delete_before(3).unwrap()], "<span class=\"x\">b</span>");
     }
 
     #[test]
@@ -1361,6 +1700,44 @@ mod tests {
         // The whole link goes with its last letter.
         let one = of("a [[b]] c");
         assert_eq!(&"a [[b]] c"[one.delete_before(3).unwrap()], "[[b]]");
+    }
+
+    #[test]
+    fn undrawn_inline_runs_stay_in_an_editable_line() {
+        // An entity beyond the named few: one drawn letter, taken whole.
+        let source = "A &sect; and &alpha; here";
+        let f = of(source);
+        assert_eq!(f.text, "A § and α here");
+        let sect = f.text.find('§').unwrap();
+        assert_eq!(&source[f.delete_before(sect + '§'.len_utf8()).unwrap()], "&sect;");
+        // The letter after it still lives where it was written.
+        let alpha = f.text.find('α').unwrap();
+        assert_eq!(&source[..f.source_for(alpha + 'α'.len_utf8())], "A &sect; and &alpha;");
+        // `<sub>`/`<sup>`/`<a>`/`<code>`: drawn from their text (the link
+        // and code as marks), each deletable whole, the line editable.
+        let source = "H<sub>2</sub>O <a href=\"https://x.y\">site</a> <code>fn</code> <ins>new</ins>";
+        let f = of(source);
+        assert_eq!(f.text, "H2O site fn new");
+        let two = f.text.find('2').unwrap();
+        assert_eq!(&source[f.delete_before(two + 1).unwrap()], "<sub>2</sub>");
+        let site = f.text.find("site").unwrap();
+        assert_eq!(f.link_at(site).unwrap().url, "https://x.y");
+        let code = f.text.find("fn").unwrap();
+        assert!(f.marks.iter().any(|(r, m)| *r == (code..code + 2) && m.code));
+        assert_eq!(&source[f.delete_before(code + 2).unwrap()], "n");
+        // An image by reference: the picture when its definition is
+        // known, its alt text as one unit when it isn't.
+        let page = super::super::page::Page::read("Text ![a photo][p] here\n\n[p]: /x.png\n");
+        let f = &page.leaves[0].flow;
+        assert_eq!(f.text, "Text \u{FFFC} here");
+        assert_eq!(f.images[0].url, "/x.png");
+        // With no definition at all it is plain text, editable as written.
+        let page = super::super::page::Page::read("Text ![a photo][p] here\n");
+        let f = &page.leaves[0].flow;
+        assert_eq!(f.text, "Text ![a photo][p] here");
+        // An empty link is one unit, not airmail for the whole line.
+        let f = of("a [](https://x.y) b");
+        assert_eq!(f.text, "a [](https://x.y) b");
     }
 
     #[test]

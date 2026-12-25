@@ -249,6 +249,27 @@ impl Enso {
         self.open_insert_popover(true, Some(anchor), window, cx)
     }
 
+    /// Inserts and formats from the palette land on the editor's
+    /// selection; when the live page has the keys its selection is the
+    /// real one (the editor's is wherever it was left), so put it
+    /// there first. (The insert popover needs no sync: from the page
+    /// its caret was just set, from the editor its selection is live.)
+    fn sync_editor_selection_from_live(&self, window: &Window, cx: &mut App) {
+        if !self.live_view(cx) {
+            return;
+        }
+        let Some(doc) = self.active.map(|i| &self.documents[i]) else { return };
+        let live = doc.live.clone();
+        let editor = doc.editor.clone();
+        let range = live.as_ref().and_then(|live| {
+            let live = live.read(cx);
+            live.focus.is_focused(window).then(|| live.caret_range()).flatten()
+        });
+        if let (Some(_), Some(range)) = (live, range) {
+            editor.update(cx, |editor, cx| editor.set_selected_range(range, cx));
+        }
+    }
+
     fn open_insert_popover(
         &mut self,
         replace_slash: bool,
@@ -291,7 +312,7 @@ impl Enso {
         if replace_slash {
             editor.update(cx, |state, cx| state.replace("/", window, cx));
         }
-        self.open_palette(window, cx);
+        self.open_palette(window, cx, false);
         if let Some(palette) = self.palette.as_mut() {
             palette.anchor = Some(anchor);
             palette.selection_bounds = selection_bounds;
@@ -314,7 +335,10 @@ impl Enso {
         true
     }
 
-    pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `sync_live`: put the page's selection in the editor first (only
+    /// from Enso's own handlers — from the page's slash menu the page
+    /// is mid-update and its caret was already set there).
+    pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>, sync_live: bool) {
         if self.palette.is_some() {
             self.close_palette(window, cx);
             return;
@@ -323,6 +347,9 @@ impl Enso {
         ensure_history(cx);
         // A locked note offers nothing to insert or format.
         let live = self.live_view(cx);
+        if sync_live {
+            self.sync_editor_selection_from_live(window, cx);
+        }
         let target = self.active.and_then(|i| {
             let doc = &self.documents[i];
             (doc.markdown && (self.mode != Mode::Read || live) && !doc.locked)
@@ -1257,7 +1284,7 @@ impl Enso {
             return;
         }
         if self.palette.is_none() {
-            self.open_palette(window, cx);
+            self.open_palette(window, cx, true);
         }
         self.start_content_search(String::new(), window, cx);
     }
@@ -1694,16 +1721,13 @@ mod ui_tests {
         for n in 0..50 {
             std::fs::write(root.join(format!("fixture-{n:02}.md")), "note").unwrap();
         }
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(w, cx);
-                    app.root = Some(root.clone());
-                    app.add_document(None, "Long paragraph.\n\n".repeat(200), None, w, cx);
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |w, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(w, cx);
+                app.root = Some(root.clone());
+                app.add_document(None, "Long paragraph.\n\n".repeat(200), None, w, cx);
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         cx.simulate_keystrokes(
@@ -1721,13 +1745,8 @@ mod ui_tests {
         let center = cx
             .update_window(handle, |_, w, _| w.viewport_size().width / 2.)
             .unwrap();
-        let before = cx.update(|cx| {
-            view.read(cx).documents[0]
-                .preview
-                .read(cx)
-                .list_state()
-                .logical_scroll_top()
-        });
+        let live = cx.update(|cx| view.read(cx).documents[0].live.clone().unwrap());
+        let before = cx.update(|cx| live.read(cx).scroll_for_test());
         visual.simulate_mouse_move(
             gpui_kit::point(center, gpui_kit::px(200.)),
             None,
@@ -1754,8 +1773,10 @@ mod ui_tests {
             ..Default::default()
         });
         draw(cx, handle);
+        // GPUI Fast suppresses hover for trackpad drift up to 16 px.
+        // Move deliberately across the same row after scrolling.
         visual.simulate_mouse_move(
-            gpui_kit::point(center + gpui_kit::px(1.), gpui_kit::px(200.)),
+            gpui_kit::point(center + gpui_kit::px(32.), gpui_kit::px(200.)),
             None,
             gpui_kit::Modifiers::default(),
         );
@@ -1776,11 +1797,7 @@ mod ui_tests {
                 "wheel should reveal later file rows: {first} -> {after}"
             );
             assert_eq!(
-                app.documents[0]
-                    .preview
-                    .read(cx)
-                    .list_state()
-                    .logical_scroll_top(),
+                live.read(cx).scroll_for_test(),
                 before,
                 "background reader must stay still"
             );
@@ -1800,15 +1817,12 @@ mod ui_tests {
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("zoo.md");
         std::fs::write(&path, "# Zoo\n\nA zebra quilt hangs here.\n").unwrap();
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.root = Some(root.clone());
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.root = Some(root.clone());
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let palette = if cfg!(target_os = "macos") { "cmd-shift-p" } else { "ctrl-shift-p" };
@@ -1851,15 +1865,12 @@ mod ui_tests {
         std::fs::write(&path, text).unwrap();
         std::fs::write(root.join("other.md"), "nothing here\n").unwrap();
         std::fs::write(root.join("photo.png"), "blue umbrella").unwrap();
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.root = Some(root.clone());
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.root = Some(root.clone());
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let key = if cfg!(target_os = "macos") { "cmd-shift-s" } else { "ctrl-shift-s" };
@@ -1914,15 +1925,12 @@ mod ui_tests {
         std::fs::write(root.join(".secret.md"), "hidden").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(std::env::temp_dir(), root.join("outside-link")).unwrap();
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.root = Some(root.clone());
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.root = Some(root.clone());
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let key = if cfg!(target_os = "macos") {
@@ -1989,22 +1997,19 @@ mod ui_tests {
             bind_view_keys(cx);
             bind_markdown_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.add_document(
-                        Some(PathBuf::from("selection.md")),
-                        "hello world".into(),
-                        None,
-                        window,
-                        cx,
-                    );
-                    app.mode = Mode::Split;
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(
+                    Some(PathBuf::from("selection.md")),
+                    "hello world".into(),
+                    None,
+                    window,
+                    cx,
+                );
+                app.mode = Mode::Split;
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
@@ -2091,17 +2096,14 @@ mod ui_tests {
         std::fs::create_dir_all(root.join("notes")).unwrap();
         let path = root.join("notes/a.md");
         std::fs::write(&path, "a").unwrap();
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.root = Some(root.clone());
-                    app.sidebar_open = false;
-                    app.add_document(Some(path.clone()), "a".into(), None, window, cx);
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.root = Some(root.clone());
+                app.sidebar_open = false;
+                app.add_document(Some(path.clone()), "a".into(), None, window, cx);
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let key = if cfg!(target_os = "macos") { "cmd-shift-p" } else { "ctrl-shift-p" };
@@ -2127,16 +2129,13 @@ mod ui_tests {
             super::super::bind_view_keys(cx);
             bind_markdown_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.add_document(Some(PathBuf::from("slash.md")), "".into(), None, window, cx);
-                    app.mode = Mode::Edit;
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(Some(PathBuf::from("slash.md")), "".into(), None, window, cx);
+                app.mode = Mode::Edit;
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
@@ -2168,16 +2167,13 @@ mod ui_tests {
             bind_view_keys(cx);
             bind_markdown_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.add_document(Some(PathBuf::from("diagram.md")), "".into(), None, window, cx);
-                    app.mode = Mode::Edit;
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(Some(PathBuf::from("diagram.md")), "".into(), None, window, cx);
+                app.mode = Mode::Edit;
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
@@ -2225,16 +2221,13 @@ mod ui_tests {
             bind_view_keys(cx);
             bind_markdown_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.add_document(Some(PathBuf::from("slash.md")), "".into(), None, window, cx);
-                    app.mode = Mode::Edit;
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(Some(PathBuf::from("slash.md")), "".into(), None, window, cx);
+                app.mode = Mode::Edit;
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
@@ -2295,22 +2288,19 @@ mod ui_tests {
             bind_view_keys(cx);
             bind_markdown_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.add_document(
-                        Some(PathBuf::from("palette.md")),
-                        "hello world".into(),
-                        None,
-                        window,
-                        cx,
-                    );
-                    app.mode = Mode::Edit;
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(
+                    Some(PathBuf::from("palette.md")),
+                    "hello world".into(),
+                    None,
+                    window,
+                    cx,
+                );
+                app.mode = Mode::Edit;
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
@@ -2385,17 +2375,14 @@ mod ui_tests {
             cx.set_global(super::History::default());
             bind_view_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.root = Some(root.clone());
-                    app.add_document(Some(note.clone()), "before after".into(), None, window, cx);
-                    app.mode = Mode::Edit;
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.root = Some(root.clone());
+                app.add_document(Some(note.clone()), "before after".into(), None, window, cx);
+                app.mode = Mode::Edit;
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
@@ -2440,21 +2427,18 @@ mod ui_tests {
             cx.set_global(super::History::default());
             bind_view_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.add_document(
-                        Some(PathBuf::from("table.md")),
-                        String::new(),
-                        None,
-                        window,
-                        cx,
-                    );
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(
+                    Some(PathBuf::from("table.md")),
+                    String::new(),
+                    None,
+                    window,
+                    cx,
+                );
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         cx.simulate_keystrokes(

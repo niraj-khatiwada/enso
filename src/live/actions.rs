@@ -53,6 +53,7 @@ pub enum Act {
     EditMarkdown,
     Duplicate,
     Delete,
+    AddBlockBelow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,14 +180,18 @@ impl LiveView {
             }
             out.push(action("Block", "Duplicate", &["copy", "clone"], Act::Duplicate));
             out.push(action("Block", "Delete", &["remove"], Act::Delete));
+            out.push(action("Block", "Add Block Below", &["add", "new", "paragraph", "below"], Act::AddBlockBelow));
             return out;
         }
         let Some(Spot::Leaf(i)) = self.spot() else { return out };
         let leaf = &self.page.leaves[i];
         let flow = &leaf.flow;
         let code = matches!(leaf.kind, Kind::Code { .. });
-        if let Some(shown) = self.shown_in(i).filter(|_| !code) {
-            let selected = !shown.is_empty();
+        let shown_in = self.shown_in(i);
+        let multi = shown_in.is_none() && self.selection().is_some() && !self.selected_parts().is_empty();
+        if !code && (shown_in.is_some() || multi) {
+            let shown = shown_in.clone().unwrap_or_else(|| self.selected_parts()[0].1.clone());
+            let selected = self.selection().is_some();
             // The row of buttons above the list, as rows too, to find by
             // typing: Remove when it's on here, else add.
             for button in self.buttons() {
@@ -269,7 +274,9 @@ impl LiveView {
                 }
             }
             // A link: edit, open or remove it. A selection: link it.
-            if let Some(link) = flow.link_at(shown.start).filter(|_| flow.link_at(shown.end).is_some()) {
+            if shown_in.is_some()
+                && let Some(link) = flow.link_at(shown.start).filter(|_| flow.link_at(shown.end).is_some())
+            {
                 if !link.wiki {
                     out.push(action("Link", "Open Link", &["browser", "visit"], Act::OpenLink(link.url.clone())));
                 }
@@ -351,6 +358,7 @@ impl LiveView {
             }
             out.push(action("Block", "Duplicate", &["copy", "clone"], Act::Duplicate));
             out.push(action("Block", "Delete", &["remove"], Act::Delete));
+            out.push(action("Block", "Add Block Below", &["add", "new", "paragraph", "below"], Act::AddBlockBelow));
         }
         out
     }
@@ -362,14 +370,23 @@ impl LiveView {
         if matches!(self.page.leaves[i].kind, Kind::Code { .. }) || self.picked.is_some() {
             return Vec::new();
         }
-        let Some(shown) = self.shown_in(i) else { return Vec::new() };
+        let shown = self.shown_in(i);
         let flow = &self.page.leaves[i].flow;
-        let wraps = flow.wraps_over(shown.clone());
-        let on = |kind: Wrap| wraps.contains(&kind) || self.html_mark(i, shown.clone(), kind).is_some();
+        let on = |kind: Wrap| match &shown {
+            Some(shown) => flow.wraps_over(shown.clone()).contains(&kind) || self.html_mark(i, shown.clone(), kind).is_some(),
+            None => {
+                let parts = self.selected_parts();
+                !parts.is_empty()
+                    && parts.iter().all(|(li, s)| {
+                        let f = &self.page.leaves[*li].flow;
+                        f.wraps_over(s.clone()).contains(&kind) || self.html_mark(*li, s.clone(), kind).is_some()
+                    })
+            }
+        };
         use gpui_kit::assets::IconName;
-        let link = flow.link_at(shown.start).is_some() && flow.link_at(shown.end).is_some();
-        let math = shown.is_empty() && flow.math_at(shown.start).is_some();
-        let mark = flow.mark_at(shown.start, false).is_some() && flow.mark_at(shown.end, false).is_some();
+        let link = shown.as_ref().is_some_and(|s| flow.link_at(s.start).is_some() && flow.link_at(s.end).is_some());
+        let math = shown.as_ref().is_some_and(|s| s.is_empty() && flow.math_at(s.start).is_some());
+        let mark = shown.as_ref().is_some_and(|s| flow.mark_at(s.start, false).is_some() && flow.mark_at(s.end, false).is_some());
         let button = |act, icon, label, active| Button { act, icon, label, active };
         vec![
             button(Act::Toggle(Wrap::Strong), IconName::Bold, "Bold", on(Wrap::Strong)),
@@ -378,7 +395,16 @@ impl LiveView {
                 Act::Underline,
                 IconName::Underline,
                 "Underline",
-                flow.tag_over(shown.clone(), "u").or_else(|| flow.tag_over(shown.clone(), "ins")).is_some(),
+                shown.as_ref().is_some_and(|s| flow.tag_over(s.clone(), "u").or_else(|| flow.tag_over(s.clone(), "ins")).is_some())
+                    || (shown.is_none()
+                        && {
+                            let parts = self.selected_parts();
+                            !parts.is_empty()
+                                && parts.iter().all(|(li, s)| {
+                                    let f = &self.page.leaves[*li].flow;
+                                    f.tag_over(s.clone(), "u").or_else(|| f.tag_over(s.clone(), "ins")).is_some()
+                                })
+                        }),
             ),
             button(Act::Toggle(Wrap::Delete), IconName::Strikethrough, "Strikethrough", on(Wrap::Delete)),
             button(Act::Toggle(Wrap::Code), IconName::Code, "Inline Code", on(Wrap::Code)),
@@ -387,6 +413,28 @@ impl LiveView {
             button(if math { Act::EditMath } else { Act::Math }, IconName::SquareRadical, "Math", math),
             button(Act::ClearFormatting, IconName::RemoveFormatting, "Clear Formatting", false),
         ]
+    }
+
+    /// Keep the selection on the same letters after a multi-line edit:
+    /// anchor and caret to the first and last segment's new spans.
+    fn reselect(&mut self, parts: &[(usize, Range<usize>)], reversed: bool) {
+        let (Some((fi, fs)), Some((li, ls))) = (parts.first(), parts.last()) else { return };
+        let f = self.page.leaves[*fi].flow.char_span(fs.clone());
+        let l = self.page.leaves[*li].flow.char_span(ls.clone());
+        if let (Some(f), Some(l)) = (f, l) {
+            if reversed {
+                self.anchor = Some(l.end);
+                self.caret = Some(f.start);
+            } else {
+                self.anchor = Some(f.start);
+                self.caret = Some(l.end);
+            }
+        }
+    }
+
+    /// Whether the selection runs backwards (the caret at its start).
+    fn selection_reversed(&self) -> bool {
+        self.anchor.is_some_and(|a| self.caret.is_some_and(|c| a > c))
     }
 
     /// The selection (or the word at the caret) in line `i`, drawn.
@@ -417,6 +465,32 @@ impl LiveView {
     /// Bold, italic, strikethrough, inline code: off when the text has it,
     /// written either way (`**` or `<b>`), else on.
     pub(super) fn toggle_format(&mut self, kind: Wrap, window: &mut Window, cx: &mut Context<Self>) {
+        // Across lines: each line's part toggled in place, last line
+        // first so earlier offsets don't move; one undo step.
+        if self.selection().is_some() {
+            let parts = self.selected_parts();
+            if parts.len() > 1 {
+                let reversed = self.selection_reversed();
+                for (i, shown) in parts.iter().rev() {
+                    let flow = self.page.leaves[*i].flow.clone();
+                    let markdown = flow.wraps_over(shown.clone()).contains(&kind);
+                    match self.html_mark(*i, shown.clone(), kind).filter(|_| !markdown) {
+                        Some((open, close)) => self.remove_tags(open, close, window, cx),
+                        None => {
+                            if matches!(self.page.leaves[*i].kind, Kind::Code { .. }) {
+                                continue;
+                            }
+                            for (range, text) in flow.toggle(kind, shown.clone()) {
+                                self.edit(range, &text, window, cx);
+                            }
+                        }
+                    }
+                }
+                self.reselect(&parts, reversed);
+                cx.notify();
+                return;
+            }
+        }
         let Some(Spot::Leaf(i)) = self.spot() else { return };
         let Some(shown) = self.selection_or_word(i) else { return };
         let markdown = self.page.leaves[i].flow.wraps_over(shown.clone()).contains(&kind);
@@ -444,6 +518,25 @@ impl LiveView {
 
     /// `<u>` on the selection (or the word), or off the run it's in.
     fn underline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection().is_some() {
+            let parts = self.selected_parts();
+            if parts.len() > 1 {
+                let reversed = self.selection_reversed();
+                for (i, shown) in parts.iter().rev() {
+                    let flow = self.page.leaves[*i].flow.clone();
+                    if let Some((open, close)) = flow.tag_over(shown.clone(), "u").or_else(|| flow.tag_over(shown.clone(), "ins")) {
+                        self.remove_tags(open, close, window, cx);
+                    } else if let Some(span) = flow.char_span(shown.clone()) {
+                        self.edit(span.end..span.end, "</u>", window, cx);
+                        self.last_edit = Some(std::time::Instant::now());
+                        self.edit(span.start..span.start, "<u>", window, cx);
+                    }
+                }
+                self.reselect(&parts, reversed);
+                cx.notify();
+                return;
+            }
+        }
         let Some(Spot::Leaf(i)) = self.spot() else { return };
         let Some(shown) = self.selection_or_word(i) else { return };
         let flow = self.page.leaves[i].flow.clone();
@@ -466,6 +559,29 @@ impl LiveView {
     /// Every mark around or in the selection (or the word) gone; its text
     /// (and links) stay.
     fn clear_formatting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection().is_some() {
+            let parts = self.selected_parts();
+            if parts.len() > 1 {
+                for (i, shown) in parts.iter().rev() {
+                    let flow = self.page.leaves[*i].flow.clone();
+                    let gone = flow.clear_edits(shown.clone());
+                    let (caret, anchor) = (self.caret, self.anchor);
+                    for (n, range) in gone.iter().enumerate() {
+                        if n > 0 {
+                            self.last_edit = Some(std::time::Instant::now());
+                        }
+                        self.edit(range.clone(), "", window, cx);
+                    }
+                    let keep = |at: usize| {
+                        gone.iter().fold(at, |at, r| if at >= r.end { at - r.len() } else if at > r.start { r.start } else { at })
+                    };
+                    self.caret = caret.map(keep);
+                    self.anchor = anchor.map(keep);
+                }
+                cx.notify();
+                return;
+            }
+        }
         let Some(Spot::Leaf(i)) = self.spot() else { return };
         let Some(shown) = self.selection_or_word(i) else { return };
         let flow = self.page.leaves[i].flow.clone();
@@ -593,6 +709,7 @@ impl LiveView {
                 let Some(range) = self.action_block() else { return };
                 self.remove_block(range, true, window, cx);
             }
+            Act::AddBlockBelow => self.add_below(window, cx),
         }
     }
 
@@ -660,14 +777,32 @@ impl LiveView {
     /// The selection (or the word at the caret) in a new case, letter by
     /// letter so its marks stay as written.
     fn change_case(&mut self, case: Case, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Spot::Leaf(i)) = self.spot() else { return };
-        let Some(mut shown) = self.shown_in(i) else { return };
-        let flow = self.page.leaves[i].flow.clone();
-        let selected = !shown.is_empty();
-        if !selected {
-            let end = flow.word_end(shown.start);
-            shown = flow.word_start(end)..end;
+        if self.selection().is_some() {
+            let parts = self.selected_parts();
+            if parts.len() > 1 {
+                for (i, shown) in parts.iter().rev() {
+                    self.recase_segment(*i, shown.clone(), case, window, cx);
+                }
+                cx.notify();
+                return;
+            }
         }
+        let Some(Spot::Leaf(i)) = self.spot() else { return };
+        let Some(shown) = self.shown_in(i) else { return };
+        let shown = if shown.is_empty() {
+            let flow = &self.page.leaves[i].flow;
+            let end = flow.word_end(shown.start);
+            flow.word_start(end)..end
+        } else {
+            shown
+        };
+        self.recase_segment(i, shown, case, window, cx);
+    }
+
+    /// `shown` of line `i` in a new case, letter by letter so its marks
+    /// stay as written.
+    fn recase_segment(&mut self, i: usize, shown: Range<usize>, case: Case, window: &mut Window, cx: &mut Context<Self>) {
+        let flow = self.page.leaves[i].flow.clone();
         let start = shown.start;
         let sentence_start = flow.text[..start].trim_end().is_empty() || flow.text[..start].trim_end().ends_with(['.', '!', '?']);
         let recase = |c: char, before: Option<char>| -> String {
@@ -721,6 +856,24 @@ impl LiveView {
                 self.recolor_mark(color, window, cx);
             }
             return;
+        }
+        if color.is_some() && self.selection().is_some() {
+            let parts = self.selected_parts();
+            if parts.len() > 1 {
+                let reversed = self.selection_reversed();
+                let hex = rich::highlight_hex(color.unwrap());
+                let open = format!("<mark color=\"{hex}\">");
+                for (i, shown) in parts.iter().rev() {
+                    let flow = self.page.leaves[*i].flow.clone();
+                    let Some(span) = flow.char_span(shown.clone()) else { continue };
+                    self.edit(span.end..span.end, "</mark>", window, cx);
+                    self.last_edit = Some(std::time::Instant::now());
+                    self.edit(span.start..span.start, &open, window, cx);
+                }
+                self.reselect(&parts, reversed);
+                cx.notify();
+                return;
+            }
         }
         let Some(Spot::Leaf(i)) = self.spot() else { return };
         let Some(shown) = self.selection_or_word(i).filter(|s| !s.is_empty()) else { return };

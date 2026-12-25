@@ -230,13 +230,17 @@ enum CloseTarget {
 
 /// Every open workspace window, so a workspace is only ever open in one.
 #[derive(Default)]
-struct OpenWindows(Vec<(AnyWindowHandle, WeakEntity<Enso>)>);
+struct OpenWindows {
+    views: Vec<(AnyWindowHandle, WeakEntity<Enso>)>,
+    opening: usize,
+    queued_urls: Vec<String>,
+}
 impl Global for OpenWindows {}
 
 fn open_views(cx: &App) -> Vec<(AnyWindowHandle, Entity<Enso>)> {
     cx.try_global::<OpenWindows>()
         .map(|w| {
-            w.0.iter()
+            w.views.iter()
                 .filter_map(|(handle, view)| Some((*handle, view.upgrade()?)))
                 .collect()
         })
@@ -675,7 +679,7 @@ impl Enso {
         let weak = cx.entity().downgrade();
         let window_handle = window.window_handle();
         cx.default_global::<OpenWindows>()
-            .0
+            .views
             .push((window_handle, weak.clone()));
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| {
@@ -833,6 +837,12 @@ impl Enso {
             self.previous_mode = self.mode;
         }
         if self.mode != mode {
+            // A hidden page no longer renders, so its focus-loss handler
+            // cannot finish the live typing group after a mode switch.
+            if let Some(live) = &self.documents[index].live {
+                let from_view = self.mode == Mode::Read || live.read(cx).focus.is_focused(window);
+                live.update(cx, |live, cx| live.switch_mode(from_view, cx));
+            }
             log::info!(target: "enso::document", "view.change path={:?} from={:?} to={mode:?}", self.documents[index].path, self.mode);
         }
         self.mode = mode;
@@ -997,17 +1007,17 @@ impl Enso {
             window.focus(&handle, cx);
         }
 
-        // Its Markdown, filled for a second, so it's plain where it is.
+        // Briefly indicate the matching block without mimicking a selection.
         if let Some((old, _)) = self.editor_flash.take() {
             old.dispose(cx);
         }
         if let Some(block) = block.filter(|b| !b.is_empty()) {
             use gpui_kit::component::input::{RangeDecoration, RangeDecorationStyle};
-            let color = cx.theme().selection;
+            let color = cx.theme().selection.opacity(0.45);
             let fill = RangeDecoration::new(block).with_style(RangeDecorationStyle::Fill).with_color(color);
             let flash = editor.update(cx, |editor, cx| editor.create_range_decorations_collection(vec![fill], cx));
             let task = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                cx.background_executor().timer(std::time::Duration::from_millis(450)).await;
                 let _ = this.update(cx, |this, cx| {
                     if let Some((flash, _)) = this.editor_flash.take() {
                         flash.dispose(cx);
@@ -2352,6 +2362,15 @@ impl Enso {
             match self.active.map(|i| &self.documents[i]).filter(|d| d.markdown) {
                 Some(doc) => {
                     let editor = doc.editor.clone();
+                    // In View the page's caret is the one that counts:
+                    // the hidden editor's selection is wherever it was left.
+                    if self.mode == Mode::Read
+                        && let Some(live) = &doc.live
+                        && let Some(range) = live.read(cx).caret_range()
+                    {
+                        live.update(cx, |live, cx| live.commit_tx(cx));
+                        editor.update(cx, |e, cx| e.set_selected_range(range, cx));
+                    }
                     let images = images.into_iter().map(PastedImage::File).collect();
                     self.paste_images(images, editor, window, cx);
                 }
@@ -2655,6 +2674,9 @@ impl Enso {
                 if let Some(reader) = &doc.large_reader {
                     let base = path.parent().map(PathBuf::from);
                     reader.update(cx, |reader, cx| reader.set_base(base, cx));
+                }
+                if let Some(live) = &doc.live {
+                    live.update(cx, |live, cx| live.set_base(path.parent().map(PathBuf::from), cx));
                 }
                 doc.path = Some(path);
                 doc.missing = false;
@@ -3181,8 +3203,8 @@ impl Render for Enso {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.wiki_frame(window, cx);
         self.save_session(cx);
-        if self.refocus {
-            self.refocus = false;
+        // The first click's file load may finish after the second starts renaming.
+        if std::mem::take(&mut self.refocus) && self.renaming.is_none() {
             let focus = self
                 .active
                 .filter(|index| self.mode != Mode::Read || !self.documents[*index].markdown)
@@ -3929,24 +3951,13 @@ impl Render for Enso {
                                 div().flex_shrink_0().w(px(16.)).h(px(24.)).mr_1p5().child(div().relative().left(px(-4.)).w(px(24.)).h(px(24.)).child(self.file_icon_button(&path, cx))).into_any_element()
                             })
                             .when(!renaming, |row| {
-                                let path = path.clone();
                                 row.child(
-                                    // Only a double-click on the name itself renames;
-                                    // the label is as wide as its text.
                                     div()
                                         .id(("file-name", i))
                                         .debug_selector(move || if entry.directory { "sidebar-folder-name".into() } else { "sidebar-file-name".into() })
                                         .min_w_0()
                                         .truncate()
-                                        .child(label)
-                                        .on_click(cx.listener(
-                                            move |this, event: &ClickEvent, w, cx| {
-                                                if event.click_count() >= 2 {
-                                                    cx.stop_propagation();
-                                                    this.start_rename(path.clone(), w, cx);
-                                                }
-                                            },
-                                        )),
+                                        .child(label),
                                 )
                             })
                             .when(renaming, |row| {
@@ -3984,17 +3995,19 @@ impl Render for Enso {
                             })
                             .when(active, |row| row.text_color(theme.foreground))
                             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
-                                if pending {
+                                if renaming {
                                     return;
                                 }
-                                // The second click of a double-click only renames,
-                                // and only on the name (see the label above).
-                                if event.click_count() >= 2 {
+                                let modifiers = event.modifiers();
+                                // Folder clicks always toggle. A second plain file click edits its name.
+                                if !entry.directory && event.click_count() >= 2 {
+                                    if event.click_count() == 2 && modifiers == Modifiers::none() {
+                                        this.start_rename(path.clone(), w, cx);
+                                    }
                                     return;
                                 }
                                 // The tree takes focus, so Rename and Delete
                                 // shortcuts act on the row just clicked.
-                                let modifiers = event.modifiers();
                                 if this.pick_row(&path, modifiers.shift, modifiers.secondary(cx)) {
                                     this.focus.focus(w, cx);
                                     cx.notify();
@@ -4356,7 +4369,7 @@ impl Render for Enso {
                             .child(
                                 ui::secondary_button("start-palette", "Command Palette")
                                     .icon(IconName::Search)
-                                    .on_click(cx.listener(|this, _, w, cx| this.open_palette(w, cx))),
+                                    .on_click(cx.listener(|this, _, w, cx| this.open_palette(w, cx, true))),
                             ),
                     ),
             );
@@ -4562,7 +4575,7 @@ impl Render for Enso {
             .on_action(cx.listener(|this, _: &NextWikiLink, _, cx| this.wiki_navigate(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousWikiLink, _, cx| this.wiki_navigate(-1, cx)))
             .on_action(cx.listener(|this, _: &DismissWikiLinks, _, cx| this.wiki_dismiss(cx)))
-            .on_action(cx.listener(|this, _: &OpenCommandPalette, w, cx| this.open_palette(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, w, cx| this.open_palette(w, cx, true)))
             .on_action(cx.listener(|this, _: &SearchEverything, w, cx| this.toggle_content_search(w, cx)))
             .on_action(cx.listener(|this, _: &PasteFiles, w, cx| this.paste_files(w, cx)))
             .on_action(cx.listener(|this, _: &FindInPage, w, cx| this.open_page_find(w, cx)))
@@ -4612,9 +4625,7 @@ impl Render for Enso {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewFolder, w, cx| this.new_folder(w, cx)))
-            // Only when the tree itself has focus: a text field passes Enter
-            // and Cmd-Backspace on to here after handling them, and acting
-            // again would reset a rename in progress (or delete a file).
+            // Only handle tree shortcuts when the tree itself has focus.
             .on_action(cx.listener(|this, _: &RenameSelected, w, cx| {
                 match this.selected_entry().filter(|_| this.focus.is_focused(w)) {
                     Some(path) => this.start_rename(path, w, cx),
@@ -5008,7 +5019,10 @@ fn open_enso_window(
     setup: impl FnOnce(&mut Enso, &mut Window, &mut Context<Enso>) + 'static,
 ) {
     // Cascade each new window off the ones already open.
-    let offset = px(28. * open_views(cx).len() as f32);
+    let count = open_views(cx).len();
+    let open = cx.default_global::<OpenWindows>();
+    let offset = px(28. * (count + open.opening) as f32);
+    open.opening += 1;
     let mut bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
     bounds.origin.x += offset;
     bounds.origin.y += offset;
@@ -5043,29 +5057,44 @@ fn open_enso_window(
             })
         },
     );
-    match opened {
-        // GPUI Kit's window root paints the theme background under everything,
-        // which would hide the system backdrop; clear it so the translucent
-        // sidebar shows through. Enso's content column paints its own.
-        Ok((handle, _)) if translucent() => {
-            let _ = handle.update(cx, |_, window, cx| {
-                if let Some(Some(root)) = window.root::<gpui_kit::base::Root>() {
-                    root.update(cx, |root, cx| {
-                        root.style().background = Some(gpui_kit::transparent_black().into());
-                        cx.notify();
-                    });
-                }
-            });
+    cx.spawn(async move |cx| {
+        match opened.await {
+            // Keep the system backdrop visible under the transparent sidebar.
+            Ok((handle, _)) if translucent() => {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some(Some(root)) = window.root::<gpui_kit::base::Root>() {
+                        root.update(cx, |root, cx| {
+                            root.style().background = Some(gpui_kit::transparent_black().into());
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+            Ok(_) => {}
+            Err(error) => log::error!("Unable to open an enso window: {error}"),
         }
-        Ok(_) => {}
-        Err(error) => eprintln!("Unable to open an enso window: {error}"),
-    }
+        cx.update(|cx| {
+            let open = cx.default_global::<OpenWindows>();
+            open.opening -= 1;
+            if open.opening == 0 {
+                let urls = std::mem::take(&mut open.queued_urls);
+                open_urls(urls, cx);
+            }
+        });
+    }).detach();
 }
 
 /// Open files and folders handed to Enso by the system (double-clicking a
 /// Markdown file in Finder, Open With, dropping on the Dock icon).
 fn open_urls(urls: Vec<String>, cx: &mut App) {
     for url in urls {
+        // The first window may still be opening when the OS sends a batch.
+        // Route the remaining files once their workspace is registered.
+        let open = cx.default_global::<OpenWindows>();
+        if open.opening > 0 {
+            open.queued_urls.push(url);
+            continue;
+        }
         let Some(path) = url::Url::parse(&url)
             .ok()
             .and_then(|url| url.to_file_path().ok())
@@ -5218,9 +5247,6 @@ fn main() {
             cx.bind_keys([
                 KeyBinding::new(if cfg!(target_os = "macos") { "cmd-backspace" } else { "delete" }, DeleteSelected, Some("Enso")),
             ]);
-            if cfg!(target_os = "macos") {
-                cx.bind_keys([KeyBinding::new("enter", RenameSelected, Some("Enso"))]);
-            }
             cx.bind_keys([
                 KeyBinding::new(if cfg!(target_os = "macos") { "cmd-shift-n" } else { "ctrl-shift-n" }, NewFolder, Some("Enso")),
             ]);
@@ -5262,10 +5288,9 @@ fn main() {
             cx.on_action(|_: &Quit, cx| cx.defer(quit_all));
             cx.on_window_closed(|cx, _| {
                 let windows = cx.windows();
-                cx.default_global::<OpenWindows>()
-                    .0
-                    .retain(|(handle, _)| windows.contains(handle));
-                if open_views(cx).is_empty() {
+                let open = cx.default_global::<OpenWindows>();
+                open.views.retain(|(handle, _)| windows.contains(handle));
+                if open.opening == 0 && open_views(cx).is_empty() {
                     cx.quit();
                 }
             })
@@ -5315,9 +5340,27 @@ pub(crate) fn use_classic_reader_for_test() {
     CLASSIC_READER.with(|c| c.set(true));
 }
 
+/// Use GPUI's synchronous test window so fixtures can borrow test data.
+/// Install the same GPUI Kit root that wraps production windows.
+#[cfg(all(test, feature = "ui-tests"))]
+fn test_window<V: Render + 'static>(
+    options: WindowOptions,
+    cx: &mut TestAppContext,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> (AnyWindowHandle, Entity<V>) {
+    let size = options.window_bounds.map_or(DEFAULT_WINDOW_SIZE, |b| b.get_bounds().size);
+    let mut view = None;
+    let handle = cx.open_window(size, |window, cx| {
+        let child = build(window, cx);
+        view = Some(child.clone());
+        gpui_kit::base::Root::new(child, window, cx)
+    });
+    (handle.into(), view.expect("test window did not build its view"))
+}
+
 #[cfg(all(test, feature = "ui-tests"))]
 mod transition_tests {
-    use super::{Enso, Mode, bind_view_keys, reader};
+    use super::{EditorState, Entity, Enso, live, Mode, bind_view_keys, reader};
     use ::core::prelude::v1::test;
     use gpui_kit::Focusable;
     use gpui_kit::{
@@ -5335,6 +5378,30 @@ mod transition_tests {
     }
 
     #[gpui_kit::test]
+    fn opening_windows_handles_concurrent_requests(cx: &mut TestAppContext) {
+        let note = std::env::temp_dir().join(format!("enso-opening-{}.md", std::process::id()));
+        std::fs::write(&note, "Opening a note").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings::init(cx);
+            bind_view_keys(cx);
+            super::open_enso_window(cx, |_, _, _| {});
+            super::open_urls(vec![url::Url::from_file_path(&note).unwrap().into()], cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let views = super::open_views(cx);
+            assert_eq!(views.len(), 1);
+            assert!(views[0].1.read(cx).documents.iter().any(|doc| doc.path.as_ref() == Some(&note)));
+            crate::settings::open(cx);
+            crate::settings::open(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        std::fs::remove_file(note).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn sidebar_icon_picker_searches_applies_and_keeps_markdown_unchanged(cx: &mut TestAppContext) {
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); });
         let root = std::env::temp_dir().join(format!("enso-icon-picker-{}", std::process::id()));
@@ -5342,14 +5409,14 @@ mod transition_tests {
         std::fs::create_dir_all(root.join("Folder")).unwrap();
         let path = root.join("note.md");
         std::fs::write(&path, "Original Markdown.").unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
                 app.sidebar_open = true;
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); }
         let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
         let bounds = visual.debug_bounds("sidebar-file-icon").expect("file icon trigger");
@@ -5435,14 +5502,14 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "# Links\n\n- A [reference][gfm]\n- A second item\n\n[gfm]: https://example.com\n\n## Next\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("references.md")), source.into(), None, window, cx);
                 app.add_document(Some(PathBuf::from("other.md")), "Other note.".into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         // The tab's cross calls close_document; the newly active page must
         // render its list and definitions without slicing an overlapping gap.
@@ -5465,13 +5532,13 @@ mod transition_tests {
         std::fs::create_dir_all(&root).unwrap();
         let paths: Vec<_> = ["a.md", "b.md", "c.md"].iter().map(|name| root.join(name)).collect();
         for path in &paths { std::fs::write(path, "original").unwrap(); }
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 for path in &paths { app.add_document(Some(path.clone()), "original".into(), None, window, cx); }
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         cx.update(|cx| view.update(cx, |app, cx| { app.close_document(1, cx); app.close_document(1, cx); }));
         std::fs::write(&paths[2], "changed on disk").unwrap();
@@ -5508,13 +5575,13 @@ mod transition_tests {
         std::fs::create_dir_all(&root).unwrap();
         let paths: Vec<_> = ["a.md", "b.md", "c.md", "d.md", "e.md"].iter().map(|name| root.join(name)).collect();
         for path in &paths { std::fs::write(path, "text").unwrap(); }
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         for path in &paths {
             let path = path.clone();
@@ -5560,9 +5627,9 @@ mod transition_tests {
         std::fs::create_dir_all(&root).unwrap();
         let paths: Vec<_> = ["a.md", "b.md", "c.md"].iter().map(|name| root.join(name)).collect();
         for path in &paths { std::fs::write(path, "text").unwrap(); }
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Enso::new(window, cx))
-        }).unwrap());
+        });
         for path in &paths {
             let path = path.clone();
             cx.update_window(handle, |_, window, cx| {
@@ -5606,7 +5673,7 @@ mod transition_tests {
         let paths: Vec<_> = ["a.md", "b.md", "c.md"].iter().map(|name| root.join(name)).collect();
         for path in &paths { std::fs::write(path, "text").unwrap(); }
         std::fs::write(deep.join("d.md"), "text").unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
@@ -5619,20 +5686,20 @@ mod transition_tests {
                 app.mode = Mode::Split;
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         draw(cx, handle);
         // c is gone before the workspace is opened again: it's skipped.
         std::fs::remove_file(&paths[2]).unwrap();
         cx.update(|cx| { let _ = handle.update(cx, |_, window, _| window.remove_window()); });
         cx.run_until_parked();
-        let (second, reopened) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (second, reopened) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         draw(cx, second);
         cx.update(|cx| {
@@ -5655,13 +5722,13 @@ mod transition_tests {
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("note.md");
         std::fs::write(&path, "first").unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(path.clone()), "first".into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let poll = |cx: &mut TestAppContext| {
             cx.executor().advance_clock(std::time::Duration::from_secs(2));
@@ -5703,7 +5770,7 @@ mod transition_tests {
         std::fs::create_dir_all(root.join("open")).unwrap();
         std::fs::create_dir_all(root.join("closed")).unwrap();
         std::fs::write(root.join("first.md"), "").unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
@@ -5711,7 +5778,7 @@ mod transition_tests {
                 app.load_folder(root.join("open"), cx);
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         let names = |cx: &mut TestAppContext, folder: &std::path::Path| -> Option<Vec<String>> {
             cx.update(|cx| {
@@ -5763,7 +5830,7 @@ mod transition_tests {
         std::fs::create_dir_all(root.join("deep")).unwrap();
         std::fs::write(root.join("one.md"), "one").unwrap();
         std::fs::write(root.join("deep/two.md"), "two").unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
@@ -5771,7 +5838,7 @@ mod transition_tests {
                 app.add_document(Some(root.join("one.md")), "one".into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         draw(cx, handle);
         // Clicked in the sidebar, then the folder collapsed.
@@ -5803,7 +5870,7 @@ mod transition_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("folder")).unwrap();
         std::fs::write(root.join("note.md"), "note").unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
@@ -5811,7 +5878,7 @@ mod transition_tests {
                 app.mode = Mode::Edit;
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         draw(cx, handle);
         let (copy, paste) = if cfg!(target_os = "macos") { ("cmd-c", "cmd-v") } else { ("ctrl-c", "ctrl-v") };
@@ -5893,7 +5960,7 @@ mod transition_tests {
         for name in ["a.md", "b.md", "c.md", "sub/d.md"] {
             std::fs::write(root.join(name), name).unwrap();
         }
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
@@ -5901,7 +5968,7 @@ mod transition_tests {
                 app.load_folder(root.join("sub"), cx);
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         cx.update_window(handle, |_, w, cx| view.update(cx, |app, cx| app.focus.focus(w, cx))).unwrap();
         draw(cx, handle);
@@ -5964,14 +6031,14 @@ mod transition_tests {
     fn find_in_the_reader_counts_steps_and_closes(cx: &mut TestAppContext) {
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); super::bind_markdown_keys(cx); });
         let source = "# Fruit\n\nAn **apple** pie, an apple tart.\n\nApples everywhere.\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("fruit.md")), source.into(), None, window, cx);
                 app.mode = Mode::Read;
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let find = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
         cx.simulate_keystrokes(handle, find);
@@ -6016,13 +6083,13 @@ mod transition_tests {
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("large.md");
         std::fs::write(&path, &source).unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_path(path.clone(), window, cx);
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         for _ in 0..3 { draw(cx, handle); }
         cx.update(|cx| {
@@ -6061,14 +6128,15 @@ mod transition_tests {
         });
         let beginning = "# Heading\n\nParagraph with **bold café 😀**.\n\n- First item\n- Second item\n\n```rust\nlet value = 42;\n```\n\n";
         let mut source = beginning.to_string();
-        source.push_str(&"More paragraphs with Unicode café 😀.\n\n".repeat(30_000));
+        let unit = "More paragraphs with Unicode café 😀.\n\n";
+        source.push_str(&unit.repeat(reader::LARGE_DOCUMENT_BYTES / unit.len() + 100));
         let code_start = source.len();
         source.push_str("```rust\n");
         source.push_str(&"let continued = 1;\n".repeat(600));
         source.push_str("```\n");
         assert!(source.len() > reader::LARGE_DOCUMENT_BYTES);
         let sections = reader::LargeReader::index(&source);
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions {
+        let (handle, view) = crate::test_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(1200.), px(900.)) })),
             ..Default::default()
         }, cx, |window, cx| cx.new(|cx| {
@@ -6076,7 +6144,7 @@ mod transition_tests {
             app.add_document(Some(PathBuf::from("large-clicks.md")), source.clone(), Some(sections), window, cx);
             app.sidebar_open = false;
             app
-        })).unwrap());
+        }));
         cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.set_mode(Mode::Split, window, cx))).unwrap();
         for _ in 0..4 { draw(cx, handle); }
         let (editor, reader) = cx.update(|cx| {
@@ -6112,7 +6180,7 @@ mod transition_tests {
     }
 
     #[gpui_kit::test]
-    fn markdown_files_use_the_live_page_below_one_mib(cx: &mut TestAppContext) {
+    fn markdown_files_use_the_live_page_below_the_limit(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             bind_view_keys(cx);
@@ -6121,26 +6189,27 @@ mod transition_tests {
         });
         let root = std::env::temp_dir().join(format!("enso-live-limit-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        // Check the former cutoff and both sides of the new cutoff through
-        // the real file-loading path, which decides whether to index sections.
-        for bytes in [256 * 1024, 1024 * 1024 - 1, 1024 * 1024] {
+        // Check both sides of the cutoff through the real file-loading
+        // path, which decides whether to index sections.
+        let limit = reader::LARGE_DOCUMENT_BYTES;
+        for bytes in [256 * 1024, limit - 1, limit] {
             let path = root.join(format!("{bytes}.md"));
             let unit = "A short paragraph.\n\n";
             let mut source = unit.repeat(bytes / unit.len());
             source.push_str(&" ".repeat(bytes - source.len()));
             std::fs::write(&path, &source).unwrap();
-            let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| {
                     let mut app = Enso::new(window, cx);
                     app.open_path(path.clone(), window, cx);
                     app
                 })
-            }).unwrap());
+            });
             cx.run_until_parked();
             cx.update(|cx| {
                 let app = view.read(cx);
                 let doc = &app.documents[0];
-                let live = bytes < 1024 * 1024;
+                let live = bytes < limit;
                 assert_eq!(doc.live.is_some(), live, "{bytes} bytes");
                 assert_eq!(doc.large_reader.is_some(), !live, "{bytes} bytes");
                 assert_eq!(doc.editor_loaded, live, "{bytes} bytes");
@@ -6161,14 +6230,14 @@ mod transition_tests {
         let source = format!("{filler}Title: The Adventures of Sherlock Holmes\n\n{filler}");
         assert!(source.len() >= reader::LARGE_DOCUMENT_BYTES);
         let sections = reader::LargeReader::index(&source);
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("big.md")), source.clone(), Some(sections), window, cx);
                 app.mode = Mode::Read;
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let find = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
         cx.simulate_keystrokes(handle, find);
@@ -6192,14 +6261,14 @@ mod transition_tests {
         let path = root.join("trip.md");
         let text = "# Trip\n\nPack the blue umbrella.\n";
         std::fs::write(&path, text).unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
                 app.mode = Mode::Split;
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         let offset = text.find("blue").unwrap();
         let _ = handle.update(cx, |_, window, cx| {
@@ -6222,14 +6291,14 @@ mod transition_tests {
     fn focus_mode_hides_the_chrome_and_fades_other_paragraphs(cx: &mut TestAppContext) {
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); super::bind_markdown_keys(cx); });
         let source = "# Title\n\nThe first paragraph.\n\nThe second one.\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("focus.md")), source.into(), None, window, cx);
                 app.mode = Mode::Edit;
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
         let at = source.find("first").unwrap();
@@ -6262,13 +6331,13 @@ mod transition_tests {
     #[gpui_kit::test]
     fn focus_mode_is_one_page_and_split_comes_back_after(cx: &mut TestAppContext) {
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); super::bind_markdown_keys(cx); });
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("split.md")), "# Split\n\nText.\n".into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let mode = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).mode);
         let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
@@ -6296,14 +6365,14 @@ mod transition_tests {
     fn a_web_address_pasted_over_words_links_them(cx: &mut TestAppContext) {
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); super::bind_markdown_keys(cx); });
         let source = "Read the guide today.";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("links.md")), source.into(), None, window, cx);
                 app.mode = Mode::Edit;
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
         let paste = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
@@ -6341,14 +6410,14 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "# Plan\n\nPack the  umbrella.\n\n<mark color=\"blue\">kept</mark>  exactly\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("live.md")), source.into(), None, window, cx);
                 app.mode = Mode::Read;
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -6402,13 +6471,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Before\n\n![one](a.png)\n\n<img src=\"b.png\" width=\"30%\" />\n\nAfter\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("images.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -6472,13 +6541,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "So $x^2$ here.[^1]\n\n[^1]: Note.\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("math.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -6521,13 +6590,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Some **bold** text\n\n$$\nE = mc^2\n$$\n\nAfter\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("raw.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -6601,13 +6670,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "A <mark color=\"blue\">noted</mark> word\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("marks.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -6653,13 +6722,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Some **bold** words and <mark color=\"#bbf7d0\">marked</mark> text.\n\n- [ ] pack bags\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("actions.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -6773,13 +6842,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "> Intro\n>\n> - one\n\n- Item:\n\n  ```sh\n  cargo run\n  ```\n\n- Quoting:\n\n  > said\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("nested.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -6833,13 +6902,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "First\n\nSecond\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("lines.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -6920,13 +6989,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "First words.\n\nSecond paragraph.\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("right-click.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -6978,13 +7047,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "<b>Bold</b>, <i>italic</i>, <u>under</u>, <s>struck</s> and ~~gone~~.\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("html-marks.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7045,13 +7114,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "# Plan\n\nFind the **word** here.\n\n## Later\n\nAnd the word again.\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("find.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7072,7 +7141,7 @@ mod transition_tests {
         cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.close_page_find(window, cx))).unwrap();
         assert!(cx.update(|cx| live.read(cx).found_for_test()).0.is_empty());
         // The outline: the caret on the heading.
-        let id = cx.update(|cx| editor.entity_id());
+        let id = cx.update(|_| editor.entity_id());
         let later = source.find("## Later").unwrap();
         cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.jump_to_heading(id, later, window, cx))).unwrap();
         draw(cx, handle);
@@ -7088,13 +7157,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Some plain words.\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("colors.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7200,13 +7269,13 @@ mod transition_tests {
             bind_view_keys(cx);
             crate::settings::init(cx);
         });
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("zoom.md")), "# Zoom\n".into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.set_mode(Mode::Read, window, cx))).unwrap();
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let size = |cx: &mut TestAppContext| cx.update(|cx| crate::typography::current(cx).size);
@@ -7230,13 +7299,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "# Title\n\nSome text.\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("modes.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7254,7 +7323,6 @@ mod transition_tests {
         cx.simulate_input(handle, "!");
         draw(cx, handle);
         assert_eq!(text(cx), "# Title\n\nSome text!.\n");
-        assert_eq!(cx.update(|cx| live.read(cx).undo_steps_for_test()), 1);
         // Cmd/Ctrl+E on the page: Edit (not a format on the text).
         cx.simulate_keystrokes(handle, if cfg!(target_os = "macos") { "cmd-e" } else { "ctrl-e" });
         draw(cx, handle);
@@ -7263,16 +7331,22 @@ mod transition_tests {
         cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.set_mode(Mode::Split, window, cx))).unwrap();
         draw(cx, handle);
         assert!(cx.update(|cx| view.read(cx).mode == Mode::Split && view.read(cx).live_view(cx)));
-        // Typed in the editor beside it: the page follows, and its own undo
-        // can't take the note back past that.
+        // Typed in the editor beside it: the page follows, and undo on
+        // the page takes it back (one history for the note).
         cx.update_window(handle, |_, window, cx| editor.update(cx, |e, cx| {
             let end = e.value().len();
             e.set_selected_range(end..end, cx);
             e.replace("More.\n".to_string(), window, cx);
         })).unwrap();
         draw(cx, handle);
-        assert_eq!(cx.update(|cx| live.read(cx).undo_steps_for_test()), 0);
         assert!(text(cx).ends_with("Some text!.\nMore.\n"));
+        cx.update_window(handle, |_, window, cx| {
+            let focus = live.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        }).unwrap();
+        cx.simulate_keystrokes(handle, if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
+        draw(cx, handle);
+        assert_eq!(text(cx), "# Title\n\nSome text!.\n");
         // A click on the page: the editor's caret goes to the same place.
         let title = cx.update(|cx| live.read(cx).text_bounds_for_test(2));
         let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
@@ -7301,13 +7375,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Before\n\n```\n```\n\nAfter\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("empty-code.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7344,13 +7418,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Before\n\n<img src=\"b.png\" alt=\"b\" width=\"50%\" />\n\nAfter\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("drag.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.set_mode(Mode::Split, window, cx))).unwrap();
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
@@ -7389,13 +7463,13 @@ mod transition_tests {
         for n in 0..80 {
             source.push_str(&format!("Paragraph {n} with some words in it.\n\n"));
         }
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("long.md")), source.clone().into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7437,13 +7511,13 @@ mod transition_tests {
         }
         let path = dir.join("note.md");
         std::fs::write(&path, &source).unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(path.clone()), source.clone().into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         // Split, the editor's caret far from the image (at the top).
         cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.set_mode(Mode::Split, window, cx))).unwrap();
         for _ in 0..6 { draw(cx, handle); cx.run_until_parked(); }
@@ -7485,13 +7559,13 @@ mod transition_tests {
         for n in 0..120 {
             source.push_str(&format!("Line {n} of the note.\n\n"));
         }
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("centre.md")), source.clone().into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.set_mode(Mode::Split, window, cx))).unwrap();
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
@@ -7522,6 +7596,7 @@ mod transition_tests {
     #[gpui_kit::test]
     #[ignore]
     fn timing_a_large_live_page(cx: &mut TestAppContext) {
+        let opening = std::time::Instant::now();
         cx.update(|cx| {
             gpui_kit::init(cx);
             bind_view_keys(cx);
@@ -7531,13 +7606,14 @@ mod transition_tests {
         let unit = "# Heading\n\nSome **bold** and *italic* text with a [link](https://x.y) and `code`.\n\n- [ ] a task\n- item two\n\n> a quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n\n";
         let kb: usize = std::env::var("ENSO_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         let source = unit.repeat(kb * 1024 / unit.len());
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("big.md")), source.clone().into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
+        eprintln!("{kb} KB: test window and document setup {:?}", opening.elapsed());
         let started = std::time::Instant::now();
         draw(cx, handle);
         eprintln!("{kb} KB: first draw {:?}", started.elapsed());
@@ -7554,6 +7630,35 @@ mod transition_tests {
             eprintln!("{kb} KB: checkbox edit and draw {:?}", started.elapsed());
         }
         assert_eq!(cx.update(|cx| view.read(cx).documents[0].editor.read(cx).value().to_string()), source);
+
+        // Measure synchronous text entry and layout, excluding OS input and GPU presentation.
+        let at = source.find("Some").unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.focus(&live.read(cx).focus.clone(), cx);
+            live.update(cx, |live, _| live.set_caret_for_test(at));
+        }).unwrap();
+        draw(cx, handle);
+        let started = std::time::Instant::now();
+        for ch in ["T", "y", "p", "e"] {
+            cx.simulate_input(handle, ch);
+            draw(cx, handle);
+        }
+        eprintln!("{kb} KB: per keystroke and draw {:?}", started.elapsed() / 4);
+        let edited = cx.update(|cx| view.read(cx).documents[0].editor.read(cx).value().to_string());
+        assert_eq!(&edited[at..at + 8], "TypeSome");
+
+        let position = cx.update(|cx| live.read(cx).view_for_test().center());
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            gpui_kit::VisualTestContext::from_window(handle, cx).simulate_event(gpui_kit::ScrollEvent {
+                position,
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-120.))),
+                ..Default::default()
+            });
+            draw(cx, handle);
+        }
+        eprintln!("{kb} KB: per scroll and draw {:?}", started.elapsed() / 10);
+        assert!(cx.update(|cx| live.read(cx).scroll_for_test().y) < px(0.));
     }
 
     #[gpui_kit::test]
@@ -7568,13 +7673,13 @@ mod transition_tests {
         for n in 0..600 {
             source.push_str(&format!("Paragraph {n:04}. {}\n\n", "Some text to wrap. ".repeat(n % 7 + 1)));
         }
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("heights.md")), source.clone(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         let settle = |cx: &mut TestAppContext| { for _ in 0..5 { draw(cx, handle); } };
         settle(cx);
         let (live, editor) = cx.update(|cx| {
@@ -7634,13 +7739,13 @@ mod transition_tests {
         for n in 0..1500 {
             source.push_str(&format!("Paragraph {n} of a long note.\n\n"));
         }
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("long-page.md")), source.clone().into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let live = cx.update(|cx| view.read(cx).documents[0].live.clone().unwrap());
         let near = source.find("Paragraph 3 ").unwrap();
@@ -7672,13 +7777,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "A <mark>note</mark> &amp; <b>bold</b>\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("html.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7715,13 +7820,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "# Title\n\nSome __bold__ words.\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("wysiwyg.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7767,13 +7872,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Packing:\n\n- [ ] bags\n- [x] tickets\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("list.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7824,13 +7929,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Pack the **blue** umbrella\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("keys.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7883,13 +7988,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Shopping\n\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("slash.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7927,13 +8032,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "First line here\n\nSecond **bold** line\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("select.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -7985,13 +8090,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "> Quote one\n\n```rust\nlet a = 1;\n```";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("blocks.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -8035,13 +8140,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "- [ ] Review **empty states** and *error messages*\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("copy.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -8084,13 +8189,13 @@ mod transition_tests {
             ("- a\n- \n- b\n", "- a\n- ".len(), "delete", "- a\n- b\n", "- a\n- ".len()),
         ];
         for (source, at, key, expected, caret) in cases {
-            let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| {
                     let mut app = Enso::new(window, cx);
                     app.add_document(Some(PathBuf::from("empty.md")), source.into(), None, window, cx);
                     app
                 })
-            }).unwrap());
+            });
             for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
             let (live, editor) = cx.update(|cx| {
                 let doc = &view.read(cx).documents[0];
@@ -8113,6 +8218,883 @@ mod transition_tests {
     }
 
     #[gpui_kit::test]
+    fn live_preview_caret_stays_on_a_blank_line_inside_a_block(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        // Open `source` with the caret at `at`, drawn, and give back the
+        // window, the live page and its editor.
+        macro_rules! open {
+            ($source:expr, $at:expr) => {{
+                let source: &str = $source;
+                let at: usize = $at;
+                let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut app = Enso::new(window, cx);
+                        app.add_document(Some(PathBuf::from("blank.md")), source.into(), None, window, cx);
+                        app
+                    })
+                });
+                for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
+                let (live, editor) = cx.update(|cx| {
+                    let doc = &view.read(cx).documents[0];
+                    (doc.live.clone().unwrap(), doc.editor.clone())
+                });
+                cx.update_window(handle, |_, window, cx| {
+                    let focus = live.read(cx).focus.clone();
+                    window.focus(&focus, cx);
+                    live.update(cx, |live, _| live.set_caret_for_test(at));
+                }).unwrap();
+                draw(cx, handle);
+                (handle, live, editor)
+            }};
+        }
+        // The caret's drawn height is between the lines at `above` and
+        // `below` in `text`, not at the top or bottom of the page.
+        macro_rules! assert_between {
+            ($live:expr, $text:expr, $above:expr, $below:expr) => {{
+                let text: &str = $text;
+                let (top, above, below) = cx.update(|cx| {
+                    (
+                        $live.read(cx).caret_bounds_for_test().unwrap().origin.y,
+                        $live.read(cx).drawn_at_for_test(text.find($above).unwrap()).unwrap().origin.y,
+                        $live.read(cx).drawn_at_for_test(text.find($below).unwrap()).unwrap().origin.y,
+                    )
+                });
+                assert!(above < top && top < below, "caret at {top:?}, lines at {above:?} and {below:?}");
+            }};
+        }
+
+        // Backspace over a one-letter paragraph between two lists: the
+        // lists become one loose list, and the caret (on the blank line
+        // the letter left) stays on that line.
+        let source = "- [x] Dia one\n- [x] Crest two\n\n|\n- [x] Yab three\n- [x] Phi four\n";
+        let (handle, live, editor) = open!(source, source.find("|\n").unwrap() + 1);
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
+        let expected = "- [x] Dia one\n- [x] Crest two\n\n- [x] Yab three\n- [x] Phi four\n";
+        assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), expected);
+        let blank = expected.find("Crest two\n").unwrap() + "Crest two\n".len();
+        assert_eq!(cx.update(|cx| live.read(cx).caret_for_test()), Some(blank));
+        assert_eq!(cx.update(|cx| live.read(cx).spot_for_test()), format!("Some(Gap({blank}))"));
+        assert_between!(live, expected, "Crest", "Yab");
+
+        // The blank line of a loose list, caret on it before any key.
+        let source = "- [x] Dia one\n- [x] Crest two\n\n- [x] Yab three\n";
+        let at = source.find("Crest two\n").unwrap() + "Crest two\n".len();
+        let (_handle, live, _editor) = open!(source, at);
+        assert_eq!(cx.update(|cx| live.read(cx).spot_for_test()), format!("Some(Gap({at}))"));
+        assert_between!(live, source, "Crest", "Yab");
+
+        // A blank quote line (`>` alone) inside a quote.
+        let source = "> one\n>\n> two\n";
+        let at = source.find("\n>\n").unwrap() + 1;
+        let (_handle, live, _editor) = open!(source, at);
+        assert_between!(live, source, "one", "two");
+    }
+
+    #[gpui_kit::test]
+    fn live_blank_rows_support_drag_copy_delete_and_undo(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point};
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let source = "- [x] Phi pending\n- [x] Yab pending\n- [x] Dia done\n\nasas\n\n\n";
+        let start = source.find("asas").unwrap();
+        let end = source.len();
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(Some(PathBuf::from("selection.md")), source.into(), None, window, cx);
+                app
+            })
+        });
+        for _ in 0..3 { draw(cx, handle); }
+        let (live, editor) = cx.update(|cx| {
+            let doc = &view.read(cx).documents[0];
+            (doc.live.clone().unwrap(), doc.editor.clone())
+        });
+        let text = |cx: &mut TestAppContext| cx.update(|cx| editor.read(cx).value().to_string());
+        let range = |cx: &mut TestAppContext| cx.update(|cx| live.read(cx).caret_range());
+        let row = |cx: &mut TestAppContext, at| {
+            cx.update(|cx| live.read(cx).drawn_at_for_test(at)).unwrap_or_else(|| panic!("missing row {at}"))
+        };
+        let drag = |cx: &mut TestAppContext, from, to| {
+            let mut visual = VisualTestContext::from_window(handle, cx);
+            visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            draw(cx, handle);
+            let mut visual = VisualTestContext::from_window(handle, cx);
+            visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+            visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            draw(cx, handle);
+        };
+        let para = row(cx, start);
+        let left = point(para.left() + px(1.), para.center().y);
+        let right = point(para.left() + px(80.), para.center().y);
+        let last = row(cx, end).center();
+        let first = row(cx, end - 2).center();
+        assert!(first.y < row(cx, end - 1).center().y && row(cx, end - 1).center().y < last.y);
+
+        // Press the already active blank line again and drag up into text.
+        VisualTestContext::from_window(handle, cx).simulate_click(last, Modifiers::none());
+        draw(cx, handle);
+        assert_eq!(range(cx), Some(end..end));
+        drag(cx, last, left);
+        assert_eq!(range(cx), Some(start..end));
+        assert_eq!(cx.update(|cx| live.read(cx).selected_text()), "asas\n\n\n");
+        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        cx.simulate_keystrokes(handle, &format!("{primary}-c"));
+        assert_eq!(cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap()), "asas\n\n\n");
+        drag(cx, left, last);
+        assert_eq!(range(cx), Some(start..end));
+        drag(cx, first, last);
+        assert_eq!(range(cx), Some(end - 2..end));
+        assert_eq!(cx.update(|cx| live.read(cx).selected_text()), "\n\n");
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
+        assert_eq!(text(cx), &source[..end - 2]);
+        assert_eq!(range(cx), Some(end - 2..end - 2));
+        cx.simulate_keystrokes(handle, &format!("{primary}-z"));
+        draw(cx, handle);
+        assert_eq!(text(cx), source);
+        VisualTestContext::from_window(handle, cx).simulate_click(last, Modifiers::none());
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, "shift-up");
+        draw(cx, handle);
+        assert_eq!(range(cx), Some(end - 1..end));
+
+        // Clearing the paragraph under a task list leaves the caret on
+        // that same row, even when selecting backwards.
+        drag(cx, right, left);
+        assert_eq!(range(cx), Some(start..start + 4));
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
+        let at = start - 1;
+        assert_eq!(range(cx), Some(at..at));
+        assert_eq!(text(cx), format!("{}\n\n\n", &source[..at]));
+        let caret = cx.update(|cx| live.read(cx).caret_bounds_for_test()).unwrap();
+        assert!((caret.center().y - left.y).abs() < px(2.), "caret {caret:?}, original row {para:?}");
+        assert!((caret.left() - para.left()).abs() < px(2.));
+        cx.simulate_input(handle, "new");
+        draw(cx, handle);
+        assert_eq!(text(cx), source.replace("asas", "new"));
+
+        // Delete from the last empty row through the whole paragraph.
+        // No extra blank line should survive the selected breaks.
+        let new_end = text(cx).len();
+        let bottom = row(cx, new_end).center();
+        drag(cx, bottom, left);
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
+        assert_eq!(text(cx), &source[..at]);
+        assert_eq!(range(cx), Some(at..at));
+        cx.simulate_input(handle, "asas");
+        draw(cx, handle);
+        assert_eq!(text(cx), source.trim_end());
+        drag(cx, left, right);
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
+        assert_eq!(text(cx), &source[..at]);
+        let caret = cx.update(|cx| live.read(cx).caret_bounds_for_test()).unwrap();
+        assert!((caret.center().y - left.y).abs() < px(2.));
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_enter_adds_blank_lines_at_the_end(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let base = "- [x] Dia one\n- [x] Crest two\n- [ ] lol\n- [x] Yab pending\n- [x] Phi pending";
+        let cases: Vec<(String, String, usize)> = vec![
+            ("trailing-nl-after".into(), format!("{base}\n"), base.len() + 1),
+            ("trailing-nl-at".into(), format!("{base}\n"), base.len()),
+            ("no-trailing-nl".into(), base.to_string(), base.len()),
+            ("two-trailing-nl".into(), format!("{base}\n\n"), base.len() + 1),
+            ("para-trailing-nl".into(), "Intro\n\nPhi pending\n".into(), "Intro\n\nPhi pending\n".len()),
+            ("para-no-nl".into(), "Intro\n\nPhi pending".into(), "Intro\n\nPhi pending".len()),
+        ];
+        for (name, source, at) in &cases {
+            let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app = Enso::new(window, cx);
+                    app.add_document(Some(PathBuf::from("hunt.md")), source.clone().into(), None, window, cx);
+                    app
+                })
+            });
+            for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
+            let (live, editor) = cx.update(|cx| {
+                let doc = &view.read(cx).documents[0];
+                (doc.live.clone().unwrap(), doc.editor.clone())
+            });
+            cx.update_window(handle, |_, window, cx| {
+                let focus = live.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                live.update(cx, |live, _| live.set_caret_for_test(*at));
+            }).unwrap();
+            draw(cx, handle);
+            // Every Enter at the end goes to a new line below the last:
+            // the drawn caret strictly descends, however the file ends.
+            let mut top = cx.update(|cx| live.read(cx).caret_bounds_for_test()).unwrap().origin.y;
+            for _ in 1..=3 {
+                cx.simulate_keystrokes(handle, "enter");
+                draw(cx, handle);
+                let now = cx.update(|cx| live.read(cx).caret_bounds_for_test()).unwrap().origin.y;
+                assert!(now > top, "{name}: caret stayed at {top:?}");
+                top = now;
+            }
+            assert!(cx.update(|cx| editor.read(cx).value().to_string()).ends_with("\n\n"), "{name}");
+            let _ = view;
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_pastes_images_and_files_like_the_editor(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let root = std::env::temp_dir().join(format!("enso-paste-test-{}-{stamp}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("enso-paste-outside-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let png = root.join("diagram.png");
+        let pdf = root.join("notes.pdf");
+        let txt = outside.join("from elsewhere.txt");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&pdf, b"%PDF-").unwrap();
+        std::fs::write(&txt, b"hi").unwrap();
+        let source = "Before  after\n";
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(Some(root.join("note.md")), source.into(), None, window, cx);
+                app
+            })
+        });
+        for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
+        assert_eq!(cx.update(|cx| view.read(cx).mode), Mode::Read);
+        let (live, editor) = cx.update(|cx| {
+            let doc = &view.read(cx).documents[0];
+            (doc.live.clone().unwrap(), doc.editor.clone())
+        });
+        let text = |cx: &mut TestAppContext| cx.update(|cx| editor.read(cx).value().to_string());
+        let paste = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
+        let copy_files = |cx: &mut TestAppContext, paths: Vec<PathBuf>| {
+            cx.update(|cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem {
+                    entries: vec![gpui_kit::ClipboardEntry::ExternalPaths(gpui_kit::ExternalPaths(paths.into()))],
+                })
+            });
+        };
+        let at_end = |cx: &mut TestAppContext| {
+            let end = text(cx).len();
+            cx.update_window(handle, |_, window, cx| {
+                let focus = live.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                live.update(cx, |live, _| live.set_caret_for_test(end));
+            }).unwrap();
+            draw(cx, handle);
+        };
+        // A copied image file: saved beside the note and linked, at the
+        // page's caret — not pasted as its path.
+        cx.update_window(handle, |_, window, cx| {
+            let focus = live.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            live.update(cx, |live, _| live.set_caret_for_test(source.find("after").unwrap()));
+        }).unwrap();
+        draw(cx, handle);
+        copy_files(cx, vec![png.clone()]);
+        cx.simulate_keystrokes(handle, paste);
+        cx.run_until_parked();
+        draw(cx, handle);
+        let pasted = text(cx);
+        assert!(pasted.contains("<img src=\".assets/images/diagram.png\""), "{pasted:?}");
+        assert!(root.join(".assets/images/diagram.png").is_file());
+        assert!(!pasted.contains(&png.to_string_lossy().to_string()), "{pasted:?}");
+        // Another file, in the note's folder: a link by its name.
+        at_end(cx);
+        copy_files(cx, vec![pdf.clone()]);
+        cx.simulate_keystrokes(handle, paste);
+        draw(cx, handle);
+        assert!(text(cx).ends_with("[notes.pdf](notes.pdf)"), "{:?}", text(cx));
+        // Another file, from elsewhere: its name alone, no path.
+        at_end(cx);
+        copy_files(cx, vec![txt.clone()]);
+        cx.simulate_keystrokes(handle, paste);
+        draw(cx, handle);
+        let pasted = text(cx);
+        assert!(pasted.ends_with("from elsewhere.txt"), "{pasted:?}");
+        assert!(!pasted.contains(&outside.to_string_lossy().to_string()), "{pasted:?}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_image_paste_on_an_empty_line_is_spaced(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let root = std::env::temp_dir().join(format!("enso-paste-probe-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let png = root.join("diagram.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let paste = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
+        // (name, source, caret, before the tag, after it, spot after)
+        let items = "- [x] Dia one\n- [x] Crest two\n- [x] Phi pending\n";
+        let cases: Vec<(String, String, usize, String, &str, &str)> = vec![
+            ("eof-one-nl".into(), items.to_string(), items.len(), "pending\n\n".into(), "", "Some(Gap("),
+            ("eof-many-nl".into(), format!("{items}{}", "\n".repeat(10)), format!("{items}{}", "\n".repeat(10)).len(), format!("pending{}", "\n".repeat(11)), "", "Some(Gap("),
+            ("eof-blank".into(), format!("{items}\n\n\n"), format!("{items}\n\n\n").len(), "pending\n\n\n\n".into(), "", "Some(Gap("),
+            ("mid-blank".into(), "- [x] Dia one\n\n- [x] Phi pending\n".into(), "- [x] Dia one\n".len(), "one\n\n".into(), "\n\n- [x] Phi pending", "Some(Gap("),
+            ("mid-text".into(), "Before  after\n".into(), "Before ".len(), "Before ".into(), " after", "Some(Leaf("),
+            ("para-blank".into(), "Para one\n\nPara two\n".into(), "Para one\n".len(), "one\n\n".into(), "\n\nPara two", "Some(Gap("),
+        ];
+        for (name, source, at, before, after, spot) in &cases {
+            let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app = Enso::new(window, cx);
+                    app.add_document(Some(root.join("note.md")), source.clone().into(), None, window, cx);
+                    app
+                })
+            });
+            for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
+            let (live, editor) = cx.update(|cx| {
+                let doc = &view.read(cx).documents[0];
+                (doc.live.clone().unwrap(), doc.editor.clone())
+            });
+            cx.update_window(handle, |_, window, cx| {
+                let focus = live.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                live.update(cx, |live, _| live.set_caret_for_test(*at));
+            }).unwrap();
+            draw(cx, handle);
+            cx.update(|cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem {
+                    entries: vec![gpui_kit::ClipboardEntry::ExternalPaths(gpui_kit::ExternalPaths(vec![png.clone()].into()))],
+                })
+            });
+            cx.simulate_keystrokes(handle, paste);
+            cx.run_until_parked();
+            draw(cx, handle);
+            let text = cx.update(|cx| editor.read(cx).value().to_string());
+            let img_at = text.find("<img").unwrap_or_else(|| panic!("{name}: no image in {text:?}"));
+            assert!(text[..img_at].ends_with(before), "{name}: before the image in {text:?}");
+            let after_at = text.find("/>").unwrap() + 2;
+            assert!(text[after_at..].starts_with(after), "{name}: after the image in {text:?}");
+            if after.is_empty() {
+                assert_eq!(after_at, text.len(), "{name}: {text:?}");
+            }
+            assert!(cx.update(|cx| live.read(cx).spot_for_test()).starts_with(spot), "{name}: spot after paste in {text:?}");
+            let _ = view;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn live_edits_preserve_surrounding_markdown(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        let url = "[go](https://a/b%2Fc?q=x%26y)";
+        let wiki = "[[100%成功]]";
+        for (source, selection, action, expected) in [
+            ("asas\n\n", 0..4, "backspace", "\n\n"),
+            ("**one**\n\n**two**", 3..12, "backspace", "**owo**"),
+            ("A👩‍💻B", 12..12, "backspace", "AB"),
+            ("A👩‍💻B", 1..1, "delete", "AB"),
+            ("One\n\nTwo", 3..3, "delete", "OneTwo"),
+            ("A\n\n\n\nB", 3..3, "delete", "A\n\n\nB"),
+            ("hello world!", 6..11, "shift-enter", "hello   \n!"),
+            ("```\nabcdef\n```", 6..6, "shift-enter", "```\nab\ncdef\n```"),
+            ("| A | B |\n|---|---|\n| abc | xyz |", 23..23, "shift-enter", "| A | B |\n|---|---|\n| a<br>bc | xyz |"),
+            ("| A | B |\n|---|---|\n| abc | xyz |", 23..23, "all", ""),
+            ("# Heading\n\nBody\n\n", 3..3, "all", ""),
+            ("\n\n\n", 1..1, "all", ""),
+            ("```\n```", 4..4, "paste", "```\nXY\n```"),
+            ("First\n", 6..6, "paste", "First\n\nXY"),
+            ("- one\n- two", 11..11, "exit", "- one\n- two\n\nXY"),
+            ("Keep **bold**\n\nnext suffix", 5..19, "backspace", "Keep  suffix"),
+            ("**abcd**\n\n*efgh*", 4..13, "backspace", "**ab***gh*"),
+            ("```\nabcdef\n```\n\nKEEP", 4..10, "tab", "```\n    \n```\n\nKEEP"),
+            (r"one \* two", 6..6, "backspace", "one  two"),
+            ("| a | b |\n|---|---|\n| x\\|y | z |", 25..25, "backspace", "| a | b |\n|---|---|\n| xy | z |"),
+            ("alpha bravo", 6..9, "home", "alpha bravo"),
+            ("alpha bravo", 6..9, "end", "alpha bravo"),
+            (url, 2..2, "link", url),
+            (wiki, 3..3, "link", wiki),
+            (
+                "Name | Count\n--- | ---\nApples | 3\nPears | 4", 1..1, "add-row",
+                "| Name | Count |\n| --- | --- |\n| Apples | 3 |\n| Pears | 4 |\n|  |  |",
+            ),
+        ] {
+            let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut app = Enso::new(window, cx);
+                    app.add_document(Some(PathBuf::from("edits.md")), source.into(), None, window, cx);
+                    app
+                })
+            });
+            for _ in 0..3 { draw(cx, handle); }
+            let (live, editor) = cx.update(|cx| {
+                let doc = &view.read(cx).documents[0];
+                (doc.live.clone().unwrap(), doc.editor.clone())
+            });
+            cx.update_window(handle, |_, window, cx| {
+                window.focus(&live.read(cx).focus.clone(), cx);
+                live.update(cx, |live, _| live.select_for_test(selection));
+            }).unwrap();
+            draw(cx, handle);
+            match action {
+                "all" => cx.simulate_keystrokes(handle, &format!("{primary}-a {primary}-a backspace")),
+                "paste" => {
+                    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("XY".into())));
+                    cx.simulate_keystrokes(handle, &format!("{primary}-v"));
+                }
+                "exit" => {
+                    cx.simulate_keystrokes(handle, "enter enter");
+                    cx.simulate_input(handle, "XY");
+                }
+                "add-row" => cx.update_window(handle, |_, window, cx| {
+                    live.update(cx, |live, cx| live.table_op_for_test("add-row", window, cx));
+                }).unwrap(),
+                "link" => {
+                    cx.simulate_keystrokes(handle, &format!("{primary}-k"));
+                    draw(cx, handle);
+                    assert!(cx.update(|cx| live.read(cx).link_card_for_test(cx)).is_some());
+                    cx.simulate_keystrokes(handle, "enter");
+                }
+                key => cx.simulate_keystrokes(handle, key),
+            }
+            draw(cx, handle);
+            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), expected, "{action} in {source:?}");
+            if matches!(action, "home" | "end") {
+                let at = if action == "home" { 0 } else { source.len() };
+                assert_eq!(cx.update(|cx| live.read(cx).caret_range()), Some(at..at));
+            }
+            cx.update_window(handle, |_, window, _| window.remove_window()).unwrap();
+        }
+    }
+
+    fn open_live(
+        cx: &mut TestAppContext, source: &str, at: usize,
+    ) -> (AnyWindowHandle, Entity<Enso>, Entity<live::LiveView>, Entity<EditorState>) {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(Some(PathBuf::from("live.md")), source.into(), None, window, cx);
+                app
+            })
+        });
+        for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
+        let (live, editor) = cx.update(|cx| {
+            let doc = &view.read(cx).documents[0];
+            (doc.live.clone().unwrap(), doc.editor.clone())
+        });
+        cx.update_window(handle, |_, window, cx| {
+            let focus = live.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            live.update(cx, |live, _| live.set_caret_for_test(at));
+        }).unwrap();
+        draw(cx, handle);
+        (handle, view, live, editor)
+    }
+
+    #[gpui_kit::test]
+    fn live_drag_across_list_gap_keeps_rows_in_place(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, VisualTestContext, point};
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        for breaks in ["\n\n\n", "\n\n\n\n"] {
+            let tasks = "- [x] Yab pending\n- [x] Dia done";
+            let source = format!("{tasks}{breaks}asas asas\n\n");
+            let end = source.len();
+            let text = source.find("asas").unwrap();
+            let task = source.find("Dia").unwrap();
+            let gap = tasks.len() + 1;
+            let (handle, _view, live, editor) = open_live(cx, &source, end);
+            let rows = |cx: &mut TestAppContext| cx.update(|cx| {
+                [task, gap, text, end - 1, end].map(|at| live.read(cx).drawn_at_for_test(at).unwrap())
+            });
+            let original = rows(cx);
+            let pos = |i: usize| point(original[i].left() + px(1.), original[i].center().y);
+            for (start, path) in [(4, [2, 1, 0, 1, 2]), (1, [2, 4, 2, 1, 0])] {
+                VisualTestContext::from_window(handle, cx).simulate_mouse_down(pos(start), MouseButton::Left, Default::default());
+                draw(cx, handle);
+                assert_eq!(rows(cx), original);
+                for i in path {
+                    VisualTestContext::from_window(handle, cx).simulate_mouse_move(pos(i), MouseButton::Left, Default::default());
+                    draw(cx, handle);
+                    assert_eq!(rows(cx), original, "drag from row {start} through row {i}");
+                    let offsets = [task, gap, text, end - 1, end];
+                    let (a, b) = (offsets[start], offsets[i]);
+                    assert_eq!(cx.update(|cx| live.read(cx).caret_range()), Some(a.min(b)..a.max(b)));
+                }
+                VisualTestContext::from_window(handle, cx).simulate_mouse_up(pos(path[4]), MouseButton::Left, Default::default());
+                draw(cx, handle);
+                assert_eq!(rows(cx), original);
+            }
+            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), source);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_clear_paragraph_above_two_empty_rows(cx: &mut TestAppContext) {
+        use gpui_kit::{VisualTestContext, point};
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let source = "- [ ] Phi pending\n- [ ] Yab pending\n- [x] ~~Dia done~~\n\nasas\n\n";
+        let start = source.find("asas").unwrap();
+        let mut keys = vec!["backspace backspace backspace backspace", "shift-home backspace", "home delete delete delete delete"];
+        if cfg!(target_os = "macos") {
+            keys.extend(["cmd-backspace", "alt-backspace", "home alt-delete", "shift-home cmd-x"]);
+        } else {
+            keys.extend(["ctrl-backspace", "home ctrl-delete", "shift-home ctrl-x"]);
+        }
+        for key in keys {
+            let (handle, _view, live, editor) = open_live(cx, source, start);
+            let row = |cx: &mut TestAppContext, at| cx.update(|cx| live.read(cx).drawn_at_for_test(at)).unwrap();
+            let original = row(cx, start);
+            let end = point(original.left() + px(80.), original.center().y);
+            for position in [row(cx, source.len() - 1).center(), row(cx, source.len()).center(), end] {
+                VisualTestContext::from_window(handle, cx).simulate_click(position, Default::default());
+                draw(cx, handle);
+            }
+            cx.simulate_keystrokes(handle, key);
+            draw(cx, handle);
+            let caret = cx.update(|cx| live.read(cx).caret_bounds_for_test()).unwrap();
+            assert!((caret.center().y - original.center().y).abs() < px(2.), "{key}: {caret:?} vs {original:?}");
+            assert!((caret.left() - original.left()).abs() < px(2.), "{key}");
+            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), source.replace("\nasas", ""), "{key}");
+            cx.simulate_input(handle, "next");
+            draw(cx, handle);
+            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), source.replace("asas", "next"), "{key}");
+            cx.update_window(handle, |_, window, _| window.remove_window()).unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_input_and_mode_changes_keep_the_selection(cx: &mut TestAppContext) {
+        use gpui_kit::EntityInputHandler;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        for mode in [Mode::Edit, Mode::Split] {
+            let (handle, view, live, editor) = open_live(cx, "First\n\nSecond", 7);
+            cx.update_window(handle, |_, w, cx| view.update(cx, |app, cx| app.set_mode(mode, w, cx))).unwrap();
+            draw(cx, handle);
+            cx.simulate_input(handle, "X");
+            draw(cx, handle);
+            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), "First\n\nXSecond");
+            cx.update_window(handle, |_, w, cx| {
+                editor.update(cx, |ed, cx| ed.set_selected_range_with_direction(7..8, true, cx));
+                view.update(cx, |app, cx| app.set_mode(Mode::Read, w, cx));
+            }).unwrap();
+            draw(cx, handle);
+            cx.update_window(handle, |_, w, cx| live.update(cx, |l, cx| {
+                assert_eq!(l.caret_range(), Some(7..8));
+                assert!(l.selected_text_range(false, w, cx).unwrap().reversed);
+                for text in ["n", "ni"] {
+                    l.replace_and_mark_text_in_range(None, text, None, w, cx);
+                    assert_eq!(l.marked_text_range(w, cx), Some(0..text.len()));
+                }
+                l.replace_text_in_range(None, "你", w, cx);
+                assert!(l.marked_text_range(w, cx).is_none());
+            })).unwrap();
+            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), "First\n\n你Second");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_arrows_retain_column_and_scroll_to_caret(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let source = "abcdefghijk\n\nx\n\nabcdefghijk\n\n".repeat(40);
+        let (handle, _view, live, _) = open_live(cx, &source, 8);
+        cx.simulate_keystrokes(handle, "down down");
+        draw(cx, handle);
+        assert_eq!(cx.update(|cx| live.read(cx).caret_range()), Some(24..24));
+        cx.simulate_keystrokes(handle, if cfg!(target_os = "macos") { "cmd-down" } else { "ctrl-end" });
+        for _ in 0..4 {
+            draw(cx, handle);
+            draw(cx, handle);
+            let (view, caret) = cx.update(|cx| (live.read(cx).view_for_test(), live.read(cx).caret_bounds_for_test().unwrap()));
+            assert!(view.top() <= caret.top() && caret.bottom() <= view.bottom(), "{caret:?} outside {view:?}");
+            cx.simulate_keystrokes(handle, "enter");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_undo_is_the_editors_and_groups_by_burst(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        let undo = format!("{primary}-z");
+        let redo = format!("{primary}-shift-z");
+        macro_rules! text {
+            ($editor:expr) => {
+                cx.update(|cx| $editor.read(cx).value().to_string())
+            };
+        }
+
+        // A burst in one spot is one step; typing in another spot right
+        // after is another. Redo replays both.
+        let source = "Alpha one\n\nBeta two\n";
+        let (handle, _view, live, editor) = open_live(cx, source, source.find("Alpha one").unwrap() + 9);
+        cx.simulate_input(handle, "aa");
+        draw(cx, handle);
+        let edited = text!(editor);
+        cx.update_window(handle, |_, _window, cx| {
+            live.update(cx, |live, _| live.set_caret_for_test(edited.find("Beta two").unwrap() + 8));
+        }).unwrap();
+        draw(cx, handle);
+        cx.simulate_input(handle, "bb");
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Alpha oneaa\n\nBeta twobb\n");
+        cx.simulate_keystrokes(handle, &undo);
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Alpha oneaa\n\nBeta two\n");
+        cx.simulate_keystrokes(handle, &undo);
+        draw(cx, handle);
+        assert_eq!(text!(editor), source);
+        cx.simulate_keystrokes(handle, &redo);
+        cx.simulate_keystrokes(handle, &redo);
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Alpha oneaa\n\nBeta twobb\n");
+
+        // One logical edit made of several replacements (bold on) is
+        // one undo step, with no half-marked text in between.
+        let source = "Make this bold now\n";
+        let (handle, _view, live, editor) = open_live(cx, source, source.find("this").unwrap());
+        cx.update_window(handle, |_, _, cx| {
+            live.update(cx, |live, _| live.select_for_test(source.find("this").unwrap()..source.find("now").unwrap() - 1));
+        }).unwrap();
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, &format!("{primary}-b"));
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Make **this bold** now\n");
+        cx.simulate_keystrokes(handle, &undo);
+        draw(cx, handle);
+        assert_eq!(text!(editor), source);
+        cx.simulate_keystrokes(handle, &redo);
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Make **this bold** now\n");
+
+        // Typing after switching panes starts a new undo step.
+        let (handle, view, _live, editor) = open_live(cx, "abc", 3);
+        cx.simulate_input(handle, "1");
+        draw(cx, handle);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| app.set_mode(Mode::Edit, window, cx));
+        }).unwrap();
+        draw(cx, handle);
+        cx.simulate_input(handle, "2");
+        draw(cx, handle);
+        assert_eq!(text!(editor), "abc12");
+        cx.simulate_keystrokes(handle, &undo);
+        draw(cx, handle);
+        assert_eq!(text!(editor), "abc1");
+
+        // Typed in View, undone in Edit, redone back in View: one history.
+        let source = "Some text.\n";
+        let (handle, view, live, editor) = open_live(cx, source, source.find("text").unwrap() + 4);
+        cx.simulate_input(handle, "!");
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Some text!.\n");
+        cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.set_mode(Mode::Edit, window, cx))).unwrap();
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, &undo);
+        draw(cx, handle);
+        assert_eq!(text!(editor), source);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| app.set_mode(Mode::Read, window, cx));
+            let focus = live.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        }).unwrap();
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, &redo);
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Some text!.\n");
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_selection_actions_across_blocks(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        macro_rules! open {
+            ($source:expr) => {{
+                let source: &str = $source;
+                let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut app = Enso::new(window, cx);
+                        app.add_document(Some(PathBuf::from("blocks.md")), source.into(), None, window, cx);
+                        app
+                    })
+                });
+                for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
+                let (live, editor) = cx.update(|cx| {
+                    let doc = &view.read(cx).documents[0];
+                    (doc.live.clone().unwrap(), doc.editor.clone())
+                });
+                cx.update_window(handle, |_, window, cx| {
+                    let focus = live.read(cx).focus.clone();
+                    window.focus(&focus, cx);
+                }).unwrap();
+                draw(cx, handle);
+                (handle, view, live, editor)
+            }};
+        }
+        macro_rules! text {
+            ($editor:expr) => {
+                cx.update(|cx| $editor.read(cx).value().to_string())
+            };
+        }
+
+        // Formatting across blocks: on in both paragraphs, off again,
+        // and cleared again from the menu — selection kept throughout.
+        let source = "Alpha one\n\nBeta two\n";
+        let (handle, _view, live, editor) = open!(source);
+        cx.update_window(handle, |_, _, cx| {
+            live.update(cx, |live, _| live.select_for_test(source.find("one").unwrap()..source.find("two").unwrap() + 3));
+        }).unwrap();
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, &format!("{primary}-b"));
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Alpha **one**\n\n**Beta two**\n");
+        cx.simulate_keystrokes(handle, &format!("{primary}-b"));
+        draw(cx, handle);
+        assert_eq!(text!(editor), source);
+        cx.simulate_keystrokes(handle, &format!("{primary}-b"));
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Alpha **one**\n\n**Beta two**\n");
+        cx.simulate_keystrokes(handle, &format!("{primary}-/"));
+        draw(cx, handle);
+        cx.update_window(handle, |_, window, cx| live.update(cx, |live, cx| live.press_for_test("Clear Formatting", window, cx))).unwrap();
+        draw(cx, handle);
+        assert_eq!(text!(editor), source);
+
+        // The palette's target is the page's selection, not the hidden
+        // editor's stale one.
+        let source = "Read the guide today.\n";
+        let (handle, _view, live, editor) = open!(source);
+        let guide = source.find("guide").unwrap()..source.find("guide").unwrap() + 5;
+        cx.update_window(handle, |_, _, cx| {
+            live.update(cx, |live, _| live.select_for_test(guide.clone()));
+        }).unwrap();
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, &format!("{primary}-shift-p"));
+        draw(cx, handle);
+        assert_eq!(cx.update(|cx| editor.read(cx).selected_range()), guide);
+        cx.simulate_keystrokes(handle, "escape");
+        draw(cx, handle);
+
+        // A web address pasted over selected words links them.
+        cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("https://example.com/guide".into())));
+        cx.update_window(handle, |_, window, cx| {
+            let focus = live.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            live.update(cx, |live, _| live.select_for_test(guide.clone()));
+        }).unwrap();
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, &format!("{primary}-v"));
+        draw(cx, handle);
+        assert_eq!(text!(editor), "Read the [guide](https://example.com/guide) today.\n");
+
+        // A locked page: a click still places the caret (and can
+        // select), typing still changes nothing.
+        let source = "Locked words here for clicking.\n";
+        let (handle, view, live, editor) = open!(source);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |app, cx| app.set_locked(0, true, cx))).unwrap();
+        draw(cx, handle);
+        let title = cx.update(|cx| live.read(cx).text_bounds_for_test(2));
+        let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+        visual.simulate_click(gpui_kit::point(title.left() + gpui_kit::px(1.), title.center().y), gpui_kit::Modifiers::default());
+        draw(cx, handle);
+        assert!(cx.update(|cx| live.read(cx).caret_for_test()).is_some());
+        cx.simulate_input(handle, "x");
+        draw(cx, handle);
+        assert_eq!(text!(editor), source);
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_adds_a_block_below_with_alt_enter(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let source = "Para one\n\nPara two\n";
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(Some(PathBuf::from("move.md")), source.into(), None, window, cx);
+                app
+            })
+        });
+        for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
+        let (live, editor) = cx.update(|cx| {
+            let doc = &view.read(cx).documents[0];
+            (doc.live.clone().unwrap(), doc.editor.clone())
+        });
+        cx.update_window(handle, |_, window, cx| {
+            let focus = live.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            live.update(cx, |live, _| live.set_caret_for_test(source.find("Para one").unwrap()));
+        }).unwrap();
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, "alt-enter");
+        draw(cx, handle);
+        assert!(cx.update(|cx| live.read(cx).caret_for_test()).is_some_and(|c| c > source.find("Para one").unwrap()));
+        cx.simulate_input(handle, "New");
+        draw(cx, handle);
+        assert!(cx.update(|cx| editor.read(cx).value().to_string()).contains("New"));
+    }
+
+    #[gpui_kit::test]
     fn live_preview_formatting_keys_and_links(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -8121,13 +9103,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Make this bold now\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("keys.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -8194,13 +9176,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "| Area | Status |\n| :--- | ---: |\n| Copy |  |";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("table.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let (live, editor) = cx.update(|cx| {
             let doc = &view.read(cx).documents[0];
@@ -8300,13 +9282,13 @@ mod transition_tests {
             crate::settings::init(cx);
         });
         let source = "Plain words then [the docs](https://enso.app) here\n";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("hover.md")), source.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let live = cx.update(|cx| view.read(cx).documents[0].live.clone().unwrap());
         let card = |cx: &mut TestAppContext| cx.update(|cx| live.read(cx).link_card_for_test(cx));
@@ -8351,13 +9333,13 @@ mod transition_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("keep.md"), "").unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         // Confirming is on unless turned off in Settings.
         cx.update(|cx| assert!(crate::settings::confirm_delete(cx)));
@@ -8383,14 +9365,14 @@ mod transition_tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(root.join("note.md"), "note").unwrap();
         std::fs::write(outside.join("from finder.md"), "copied").unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(root.clone(), cx);
                 app.add_document(Some(root.join("note.md")), "note".into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         cx.run_until_parked();
         draw(cx, handle);
         // Dragging the open note into the folder moves the file; its tab follows.
@@ -8437,13 +9419,13 @@ mod transition_tests {
         let note = root.join("Trip Notes.md");
         let text = "# Trip\n\n![photo](pics/p.png)\n";
         std::fs::write(&note, text).unwrap();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(note.clone()), text.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let run = |cx: &mut TestAppContext, format, images, name: &str| {
             cx.update_window(handle, |_, window, cx| {
@@ -8489,9 +9471,9 @@ mod transition_tests {
     #[gpui_kit::test]
     fn toasts_replace_in_place_hide_themselves_and_stay_few(cx: &mut TestAppContext) {
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); });
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Enso::new(window, cx))
-        }).unwrap());
+        });
         let showing = |cx: &mut TestAppContext| cx.update(|cx| {
             view.read(cx).toasts.iter().filter(|t| !t.leaving).map(|t| t.toast.title.to_string()).collect::<Vec<_>>()
         });
@@ -8530,7 +9512,7 @@ mod transition_tests {
     fn pinned_tabs_stay_first_and_ignore_close_until_unpinned(cx: &mut TestAppContext) {
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); });
         let paths: Vec<_> = ["a.md", "b.md", "c.md", "d.md"].iter().map(PathBuf::from).collect();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 for path in &paths { app.add_document(Some(path.clone()), String::new(), None, window, cx); }
@@ -8553,7 +9535,7 @@ mod transition_tests {
                 app.active = Some(0);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let close = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" };
         cx.simulate_keystrokes(handle, close);
@@ -8610,7 +9592,7 @@ mod transition_tests {
         std::fs::create_dir_all(&two).unwrap();
         let paths: Vec<_> = ["a.md", "b.md", "c.md", "d.md"].iter().map(|name| one.join(name)).collect();
         for path in &paths { std::fs::write(path, "text").unwrap(); }
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.open_folder(one.clone(), cx);
@@ -8620,7 +9602,7 @@ mod transition_tests {
                 app.active = Some(2); // a, after c and b.
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |app, cx| app.switch_workspace(two.clone(), false, window, cx));
@@ -8647,14 +9629,14 @@ mod transition_tests {
     fn moving_a_tab_keeps_the_same_document_active(cx: &mut TestAppContext) {
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); });
         let paths: Vec<_> = ["a.md", "b.md", "c.md"].iter().map(PathBuf::from).collect();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 for path in &paths { app.add_document(Some(path.clone()), String::new(), None, window, cx); }
                 app.active = Some(0);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let order = |cx: &mut TestAppContext| cx.update(|cx| {
             let app = view.read(cx);
@@ -8684,13 +9666,13 @@ mod transition_tests {
                 p.split_order_path = Some(path.clone());
             });
         });
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(None, "# Heading\n\nBody".into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let shortcut = if cfg!(target_os = "macos") { "cmd-shift-\\" } else { "ctrl-shift-\\" };
         cx.simulate_keystrokes(handle, shortcut);
@@ -8734,14 +9716,14 @@ mod transition_tests {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 2000 1000"><rect width="2000" height="1000" fill="#f97316"/></svg>"##;
         std::fs::write(&path, svg).unwrap();
         assert!(image::image_dimensions(&path).is_err(), "SVG uses the unknown-dimensions path");
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions {
+        let (handle, view) = crate::test_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(1000.), px(700.)) })),
             ..Default::default()
         }, cx, |window, cx| cx.new(|cx| {
             let mut app = Enso::new(window, cx);
             app.open_lightbox(super::media::Lightbox::Image(path.clone()), window, cx);
             app
-        })).unwrap());
+        }));
         for viewport in [size(px(1000.), px(700.)), size(px(520.), px(700.)), size(px(1400.), px(800.))] {
             cx.simulate_window_resize(handle, viewport);
             for _ in 0..4 { draw(cx, handle); }
@@ -8768,9 +9750,9 @@ mod transition_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let source = "flowchart LR\n  A --> B";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Enso::new(window, cx))
-        }).unwrap());
+        });
         draw(cx, handle);
         // Copy: a PNG on the clipboard.
         cx.update(|cx| view.update(cx, |app, cx| app.copy_diagram(source, cx)));
@@ -8865,7 +9847,7 @@ mod transition_tests {
             bind_view_keys(cx);
             super::bind_markdown_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 for name in ["a.md", "b.md", "c.md"] {
@@ -8874,7 +9856,7 @@ mod transition_tests {
                 app.active = Some(0);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let active = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).active);
         cx.simulate_keystrokes(handle, "ctrl-tab");
@@ -8903,13 +9885,13 @@ mod transition_tests {
             super::bind_markdown_keys(cx);
         });
         let text = "hello";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("note.md")), text.into(), None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let key = if cfg!(target_os = "macos") { "cmd-b" } else { "ctrl-b" };
         let open = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).sidebar_open);
@@ -8943,14 +9925,14 @@ mod transition_tests {
             super::bind_markdown_keys(cx);
         });
         let text = "- [ ] task\n\nhello";
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("locked.md")), text.into(), None, window, cx);
                 app.mode = Mode::Edit;
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
         cx.update_window(handle, |_, window, cx| {
@@ -8989,13 +9971,13 @@ mod transition_tests {
         }
         source.push_str("- one\n- two\n- three\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn x() {}\n```\n");
         let text = source.clone();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("click.md")), text, None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         cx.update_window(handle, |_, window, cx| view.update(cx, |app, cx| app.set_mode(Mode::Split, window, cx))).unwrap();
         for _ in 0..3 {
             draw(cx, handle);
@@ -9024,13 +10006,13 @@ mod transition_tests {
         let source = include_str!("../Get Started.md").to_string()
             + "\n\n> quote\n>\n> > nested\n\n<table><tr><td>x</td></tr></table>\n\n<img src=\"a.png\" width=\"50%\" />\n\nA footnote.[^1]\n\n[^1]: Note.\n[gfm]: https://example.com\n\n$$\nE = mc^2\n$$\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\n- [x] done\n\n---\n";
         let text = source.clone();
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.add_document(Some(PathBuf::from("sample.md")), text, None, window, cx);
                 app
             })
-        }).unwrap());
+        });
         for _ in 0..3 {
             draw(cx, handle);
         }
@@ -9042,7 +10024,7 @@ mod transition_tests {
     fn dragging_tabs_both_ways_including_gaps_and_end_of_strip(cx: &mut TestAppContext) {
         use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point};
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); });
-        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 for name in ["a.md", "b.md", "c.md"] {
@@ -9051,7 +10033,7 @@ mod transition_tests {
                 app.active = Some(0);
                 app
             })
-        }).unwrap());
+        });
         draw(cx, handle);
         let mut visual = VisualTestContext::from_window(handle, cx);
         let order = |cx: &mut TestAppContext| cx.update(|cx| {
@@ -9108,15 +10090,12 @@ mod transition_tests {
             gpui_kit::init(cx);
             bind_view_keys(cx);
         });
-        let (handle, _view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = Enso::new(window, cx);
-                    view.add_document(Some(PathBuf::from("a.md")), "a".into(), None, window, cx);
-                    view
-                })
+        let (handle, _view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut view = Enso::new(window, cx);
+                view.add_document(Some(PathBuf::from("a.md")), "a".into(), None, window, cx);
+                view
             })
-            .unwrap()
         });
         draw(cx, handle);
         // The first press closes the tab, the window stays.
@@ -9133,23 +10112,20 @@ mod transition_tests {
     fn only_recently_viewed_documents_keep_a_preview(cx: &mut TestAppContext) {
         crate::use_classic_reader_for_test();
         cx.update(|cx| gpui_kit::init(cx));
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = Enso::new(window, cx);
-                    for n in 0..5 {
-                        view.add_document(
-                            Some(PathBuf::from(format!("n{n}.md"))),
-                            format!("# Note {n}"),
-                            None,
-                            window,
-                            cx,
-                        );
-                    }
-                    view
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut view = Enso::new(window, cx);
+                for n in 0..5 {
+                    view.add_document(
+                        Some(PathBuf::from(format!("n{n}.md"))),
+                        format!("# Note {n}"),
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                view
             })
-            .unwrap()
         });
         let view_tab = |cx: &mut TestAppContext, i: usize| {
             cx.update(|cx| view.update(cx, |view, cx| {
@@ -9185,6 +10161,66 @@ mod transition_tests {
     }
 
     #[gpui_kit::test]
+    fn tree_clicks_toggle_folders_and_double_click_renames_only_files(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, VisualTestContext};
+
+        let root = std::env::temp_dir().join(format!("enso-tree-clicks-{}", std::process::id()));
+        let folder = root.join("Folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(root.join("note.md"), "hi").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+        });
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.open_folder(root.clone(), cx);
+                app.sidebar_open = true;
+                app
+            })
+        });
+        for _ in 0..3 { draw(cx, handle); }
+        let click = |cx: &mut TestAppContext, selector: &'static str, click_count| {
+            let mut visual = VisualTestContext::from_window(handle, cx);
+            let position = visual.debug_bounds(selector).unwrap().center();
+            let button = MouseButton::Left;
+            let modifiers = Modifiers::none();
+            visual.simulate_event(MouseDownEvent { position, button, modifiers, click_count, first_mouse: false });
+            visual.simulate_event(MouseUpEvent { position, button, modifiers, click_count });
+            draw(cx, handle);
+        };
+        for (count, expanded) in [(1, true), (2, false), (3, true), (1, false), (2, true), (3, false)] {
+            click(cx, "sidebar-folder-name", count);
+            cx.update(|cx| {
+                let app = view.read(cx);
+                assert_eq!(app.expanded.contains(&folder), expanded);
+                assert!(app.renaming.is_none());
+            });
+        }
+        cx.simulate_keystrokes(handle, "enter");
+        assert!(cx.update(|cx| view.read(cx).renaming.is_none()));
+        click(cx, "sidebar-file-name", 1);
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert_eq!(app.documents.len(), 1);
+            assert!(app.renaming.is_none());
+        });
+        click(cx, "sidebar-file-name", 2);
+        draw(cx, handle);
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert_eq!(app.renaming.as_ref(), Some(&root.join("note.md")));
+            assert_eq!(app.documents.len(), 1);
+        });
+        cx.simulate_input(handle, "updated");
+        cx.simulate_keystrokes(handle, "enter");
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(root.join("updated.md")).unwrap(), "hi");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn tree_shortcuts_rename_and_clean_up_deleted_entries(cx: &mut TestAppContext) {
         let root = std::env::temp_dir().join(format!("enso-tree-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -9195,16 +10231,13 @@ mod transition_tests {
             gpui_kit::init(cx);
             bind_view_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = Enso::new(window, cx);
-                    view.open_folder(root.clone(), cx);
-                    view.selected = Some(note.clone());
-                    view
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut view = Enso::new(window, cx);
+                view.open_folder(root.clone(), cx);
+                view.selected = Some(note.clone());
+                view
             })
-            .unwrap()
         });
         draw(cx, handle);
         // Rename opens the name field on the selected row, which stays open
@@ -9241,22 +10274,19 @@ mod transition_tests {
             bind_view_keys(cx);
             super::bind_markdown_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = Enso::new(window, cx);
-                    view.add_document(
-                        Some(PathBuf::from("note.md")),
-                        "- one".into(),
-                        None,
-                        window,
-                        cx,
-                    );
-                    view.mode = Mode::Edit;
-                    view
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut view = Enso::new(window, cx);
+                view.add_document(
+                    Some(PathBuf::from("note.md")),
+                    "- one".into(),
+                    None,
+                    window,
+                    cx,
+                );
+                view.mode = Mode::Edit;
+                view
             })
-            .unwrap()
         });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
@@ -9308,32 +10338,29 @@ mod transition_tests {
         };
         let expected = source.clone();
         let sections = reader::LargeReader::index(&source);
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Default::default(),
-                        size: size(px(1000.), px(700.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    cx.new(|cx| {
-                        let mut view = Enso::new(window, cx);
-                        view.add_document(
-                            Some(PathBuf::from("large.md")),
-                            source,
-                            Some(sections),
-                            window,
-                            cx,
-                        );
-                        view
-                    })
-                },
-            )
-            .unwrap()
-        });
+        let (handle, view) = crate::test_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1000.), px(700.)),
+                })),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    let mut view = Enso::new(window, cx);
+                    view.add_document(
+                        Some(PathBuf::from("large.md")),
+                        source,
+                        Some(sections),
+                        window,
+                        cx,
+                    );
+                    view
+                })
+            },
+        );
         draw(cx, handle);
         for iteration in 0..4 {
             let started = std::time::Instant::now();
@@ -9496,34 +10523,31 @@ mod transition_tests {
         for path in &paths {
             std::fs::write(path, "original").unwrap();
         }
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Default::default(),
-                        size: size(px(1000.), px(700.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    cx.new(|cx| {
-                        let mut view = Enso::new(window, cx);
-                        for path in &paths {
-                            view.add_document(
-                                Some(path.clone()),
-                                "original".into(),
-                                None,
-                                window,
-                                cx,
-                            );
-                        }
-                        view
-                    })
-                },
-            )
-            .unwrap()
-        });
+        let (handle, view) = crate::test_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1000.), px(700.)),
+                })),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    let mut view = Enso::new(window, cx);
+                    for path in &paths {
+                        view.add_document(
+                            Some(path.clone()),
+                            "original".into(),
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    view
+                })
+            },
+        );
         draw(cx, handle);
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| {

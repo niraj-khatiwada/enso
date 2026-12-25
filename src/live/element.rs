@@ -3,14 +3,11 @@
 //! them), then paints the caret and hands the platform's text input
 //! (typing, IME) to the view.
 
-use super::LiveView;
+use super::{BLANK_LEAF, LiveView};
 use gpui_kit::base::text::editor_host::{LeafGeometry, collect_leaf_geometry};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
 use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
-
-/// The key of a new, empty paragraph being written between blocks.
-pub const GAP_LEAF: u64 = 1;
 
 /// The key line `index` of the page reports its layout under.
 pub fn leaf_key(index: usize) -> u64 {
@@ -33,13 +30,6 @@ impl LiveElement {
         child: AnyElement,
     ) -> Self {
         Self { view, geometry, decorations: Some(decorations), child: Some(child) }
-    }
-}
-
-impl IntoElement for LiveElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -94,17 +84,37 @@ impl Element for LiveElement {
         let focus = self.view.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
         child.paint(window, cx);
-        if !focus.is_focused(window) {
-            return;
-        }
         let view = self.view.read(cx);
-        // The caret, when nothing is selected.
-        if view.has_selection() {
+        let focused = focus.is_focused(window);
+        // Hold the text cursor across padding and controls during a drag.
+        if focused && view.dragging {
+            window.set_window_cursor_style(CursorStyle::IBeam);
+        }
+        if let Some(range) = view.selection().filter(|_| view.shows_selection(focused)) {
+            // Empty paragraphs have no glyphs for the text renderer to
+            // highlight. Give each selected line break a space-wide mark.
+            let rows = self.geometry.borrow();
+            let starts_empty = rows.contains_key(&(BLANK_LEAF + range.start as u64));
+            for (&key, geometry) in rows.iter() {
+                let Some(offset) = key.checked_sub(BLANK_LEAF) else { continue };
+                let at = offset as usize;
+                if range.contains(&at) || (!starts_empty && at == range.end) {
+                    let mut mark = super::caret_bounds(geometry, 0);
+                    mark.size.width = geometry.line_height() * 0.32;
+                    if view.scroll.bounds().intersects(&mark) {
+                        window.paint_quad(fill(mark, cx.theme().selection));
+                    }
+                }
+            }
             return;
         }
+        if !focused { return; }
         let (Some(key), Some(local)) = (view.active_key(), view.caret_in_active()) else { return };
         if let Some(geometry) = self.geometry.borrow().get(&key) {
-            window.paint_quad(fill(super::caret_bounds(geometry, local), cx.theme().caret));
+            let caret = super::caret_bounds(geometry, local);
+            if view.scroll.bounds().intersects(&caret) {
+                window.paint_quad(fill(caret, cx.theme().caret));
+            }
         }
     }
 }

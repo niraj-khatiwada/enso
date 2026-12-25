@@ -58,6 +58,7 @@ pub struct Preferences {
     /// Ask GitHub once a day whether a newer enso is out.
     pub check_updates: bool,
     window: Option<AnyWindowHandle>,
+    opening: bool,
     path: Option<PathBuf>,
 }
 impl Global for Preferences {}
@@ -278,6 +279,7 @@ pub fn init(cx: &mut App) {
         sidebar_open,
         check_updates,
         window: None,
+        opening: false,
         path,
     });
     apply(appearance, cx);
@@ -425,6 +427,10 @@ pub fn open(cx: &mut App) {
             return;
         }
     }
+    if cx.global::<Preferences>().opening {
+        return;
+    }
+    cx.global_mut::<Preferences>().opening = true;
     let result = gpui_kit::open_window(
         WindowOptions {
             titlebar: Some(if cfg!(target_os = "macos") {
@@ -466,9 +472,18 @@ pub fn open(cx: &mut App) {
             })
         },
     );
-    if let Ok((handle, _)) = result {
-        cx.update_global::<Preferences, _>(|prefs, _| prefs.window = Some(handle));
-    }
+    cx.spawn(async move |cx| {
+        let opened = result.await;
+        cx.update(|cx| {
+            cx.update_global::<Preferences, _>(|prefs, _| {
+                prefs.opening = false;
+                match opened {
+                    Ok((handle, _)) => prefs.window = Some(handle),
+                    Err(error) => log::error!("Unable to open settings: {error}"),
+                }
+            });
+        });
+    }).detach();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

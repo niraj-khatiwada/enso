@@ -924,18 +924,15 @@ mod ui_tests {
             bind_view_keys(cx);
             bind_markdown_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(w, cx);
-                    app.root = Some(root.clone());
-                    app.link_snapshot = snapshot;
-                    app.add_document(Some(from.clone()), "".into(), None, w, cx);
-                    app.mode = Mode::Edit;
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |w, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(w, cx);
+                app.root = Some(root.clone());
+                app.link_snapshot = snapshot;
+                app.add_document(Some(from.clone()), "".into(), None, w, cx);
+                app.mode = Mode::Edit;
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
@@ -1027,17 +1024,14 @@ mod ui_tests {
             gpui_kit::init(cx);
             bind_view_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(w, cx);
-                    app.root = Some(root.clone());
-                    app.add_document(Some(old.clone()), source.into(), None, w, cx);
-                    app.refresh_links(cx);
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |w, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(w, cx);
+                app.root = Some(root.clone());
+                app.add_document(Some(old.clone()), source.into(), None, w, cx);
+                app.refresh_links(cx);
+                app
             })
-            .unwrap()
         });
         let settle = |cx: &mut TestAppContext| {
             for _ in 0..22 {
@@ -1134,19 +1128,16 @@ mod ui_tests {
             let new = root.join("lol/big.md");
             std::fs::write(&old, &source).unwrap();
             let sections = large.then(|| reader::LargeReader::index(&source));
-            let (handle, view) = cx.update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                    cx.new(|cx| {
-                        let mut app = Enso::new(w, cx);
-                        app.root = Some(root.clone());
-                        app.add_document(Some(old.clone()), source.clone(), sections, w, cx);
-                        if editing {
-                            app.mode = Mode::Edit;
-                        }
-                        app
-                    })
+            let (handle, view) = crate::test_window(WindowOptions::default(), cx, |w, cx| {
+                cx.new(|cx| {
+                    let mut app = Enso::new(w, cx);
+                    app.root = Some(root.clone());
+                    app.add_document(Some(old.clone()), source.clone(), sections, w, cx);
+                    if editing {
+                        app.mode = Mode::Edit;
+                    }
+                    app
                 })
-                .unwrap()
             });
             draw(cx, handle);
             if editing {
@@ -1220,17 +1211,14 @@ mod ui_tests {
             gpui_kit::init(cx);
             bind_view_keys(cx);
         });
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(w, cx);
-                    app.root = Some(root.clone());
-                    app.add_document(Some(from.clone()), source.into(), None, w, cx);
-                    app.mode = Mode::Edit;
-                    app
-                })
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |w, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(w, cx);
+                app.root = Some(root.clone());
+                app.add_document(Some(from.clone()), source.into(), None, w, cx);
+                app.mode = Mode::Edit;
+                app
             })
-            .unwrap()
         });
         draw(cx, handle);
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
