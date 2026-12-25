@@ -128,6 +128,14 @@ pub fn flow(source: &str, range: Range<usize>) -> Option<Flow> {
 /// such as a list item's text. `empty_at` is where typing goes when empty.
 pub fn from_inline(source: &str, heading: Option<u8>, children: &[Node], empty_at: usize) -> Option<Flow> {
     let mut flow = Flow { heading, empty_at, ..Default::default() };
+    // The parser can consume the break after an otherwise empty checkbox
+    // as part of the marker. Map that row before the continuation text.
+    if let Some(first) = children.first().and_then(Node::position)
+        && empty_at < first.start.offset
+        && source[empty_at..first.start.offset].starts_with(['\r', '\n'])
+    {
+        push_atom(&mut flow, "\n", empty_at..first.start.offset, TextMark::default());
+    }
     walk(source, 0, children, TextMark::default(), &mut flow)?;
     // A line break in a list item or a quote is followed by the container's
     // indent or `> `, which isn't drawn: it goes with the break, so deleting
@@ -918,7 +926,8 @@ fn push_text(block: &str, base: usize, at: Range<usize>, value: &str, mark: &Tex
     let mut run_start = flow.text.len();
     let mut run_link: Option<usize> = None;
     let mut wiki_spans: Vec<(usize, Range<usize>, Range<usize>)> = Vec::new();
-    let mut after_break = false;
+    // A task's first break can precede this text node (empty checkbox row).
+    let mut after_break = flow.text.ends_with('\n');
     let mut chars = value.char_indices().peekable();
     while let Some((vi, c)) = chars.next() {
         let (mut i, mut s) = source.next()?;

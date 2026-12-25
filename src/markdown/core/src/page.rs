@@ -405,7 +405,7 @@ impl Page {
         let mut page = Page::default();
         let mut raw_placed = false;
         let blocks = tree.children().into_iter().flatten().flat_map(|node| {
-            crate::images::block_ranges(node, source).map(move |range| (node, range))
+            crate::block_ranges(node, source).map(move |range| (node, range))
         });
         for (node, range) in blocks {
             // The raw Markdown: one block of text where these blocks were.
@@ -418,8 +418,7 @@ impl Page {
                 }
                 continue;
             }
-            // An image-only line is its own block. Reparse the intervening
-            // text only, so typing between images keeps an editable caption.
+            // Reparse fragments around standalone images, tasks and tables.
             if node.position().is_some_and(|p| p.start.offset != range.start || p.end.offset != range.end) {
                 let part = &source[range.clone()];
                 let image = node.children().into_iter().flatten().any(|child| {
@@ -465,6 +464,17 @@ impl Page {
                 Node::Blockquote(quote) if crate::callout::Callout::parse(node).is_none() => {
                     let mark = page.leaves.len();
                     let mut leaves = Vec::new();
+                    // Keep the caret inside a newly typed quote, at the same
+                    // inset as its first character.
+                    if quote.children.is_empty() && !source[range.clone()].contains('\n') {
+                        let at = range.end;
+                        leaves.push(page.leaves.len());
+                        page.leaves.push(Leaf {
+                            span: at..at,
+                            flow: flow::Flow::empty(at),
+                            kind: Kind::Quote { lead: lead_of(source, at) },
+                        });
+                    }
                     let ok = quote.children.iter().all(|child| {
                         let Node::Paragraph(p) = child else { return false };
                         let Some(at) = p.position.as_ref() else { return false };
@@ -849,7 +859,9 @@ fn text(page: &mut Page, source: &str, heading: Option<u8>, children: &[Node], r
     let end = range.end;
     match flow::from_inline(source, heading, children, end) {
         Some(mut flow) => {
-            let end = flow.take_trailing_spaces(source, end);
+            // Spaces after the hashes of an empty heading are part of the
+            // marker. Drawing them would shift the caret until typing begins.
+            let end = if heading.is_some() && children.is_empty() { end } else { flow.take_trailing_spaces(source, end) };
             page.leaves.push(Leaf { span: range.start..end, flow, kind: Kind::Text { block: range } });
             Shape::Text(page.leaves.len() - 1)
         }
@@ -1091,7 +1103,12 @@ fn item_leaf(source: &str, item: &ListItem) -> Option<ItemLeaf> {
     }
     // The text starts after the marker and checkbox.
     let content_start = match paragraph.and_then(|p| p.position.as_ref()) {
-        Some(p) => p.start.offset,
+        Some(p) => {
+            // A task with its first word on the next line still has an
+            // editable row immediately after the checkbox.
+            let prefix = &source[range.start..p.start.offset];
+            range.start + prefix.find(['\r', '\n']).unwrap_or(prefix.len())
+        }
         None => {
             // An empty item: just after its marker (and checkbox), on its line.
             let line_end = source[range.start..].find('\n').map_or(source.len(), |i| range.start + i);
@@ -1142,6 +1159,44 @@ fn item_leaf(source: &str, item: &ListItem) -> Option<ItemLeaf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_block_marker_keeps_plain_text_after_tasks_at_the_margin() {
+        for source in ["- [ ] Well hello\nNext", "- [x] Done\r\nNext", "- [ ]\nNext"] {
+            let page = Page::read(source);
+            assert_eq!(page.blocks.len(), 2, "{source:?}");
+            assert!(matches!(page.blocks[1].1, Shape::Text(_)));
+            assert_eq!(page.leaves[1].flow.source_for(0), source.find("Next").unwrap());
+        }
+        for source in ["- [ ] Task\n  Next", "- [x] Done  \nNext", "- [ ] **two\nlines**"] {
+            assert_eq!(Page::read(source).blocks.len(), 1, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn live_block_marker_keeps_an_empty_task_row_before_continuation_text() {
+        let page = Page::read("- [ ]\n  Next");
+        let leaf = &page.leaves[0];
+        assert_eq!(leaf.flow.text, "\nNext");
+        assert_eq!(leaf.flow.source_for(0), 5);
+        assert_eq!(leaf.flow.source_for(1), 8);
+        assert_eq!(page.leaf_at(5), Some(0));
+    }
+
+    #[test]
+    fn live_block_marker_separates_only_unindented_tables() {
+        for above in ["- Item", "- [x] Item", "> Quote", "## Heading"] {
+            let source = format!("{above}\r\n| A | B |\r\n| --- | :--- |\r\n| x | y |");
+            let page = Page::read(&source);
+            assert_eq!(page.blocks.len(), 2, "{above}");
+            assert_eq!(&source[page.blocks[0].0.clone()], above);
+            assert!(matches!(page.blocks[1].1, Shape::Table { .. }));
+        }
+        for source in ["- Item\n| plain |\n| text |", "- Item\n  | A |\n  | --- |", "> Quote\n> | A |\n> | --- |"] {
+            let page = Page::read(source);
+            assert!(!page.blocks.iter().any(|(_, shape)| matches!(shape, Shape::Table { .. })));
+        }
+    }
 
     #[test]
     fn callouts_stay_drawn_as_callouts() {

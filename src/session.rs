@@ -9,6 +9,7 @@
 //! workspace	/path/to/folder
 //! mode	split
 //! sidebar	open	248
+//! sort	title	asc	folders
 //! active	1
 //! tab	/path/to/folder/a.md
 //! tab	/path/to/folder/b.md
@@ -17,6 +18,7 @@
 //!
 //! Only saved files are kept: an unsaved note has no file to reopen.
 
+use crate::files::{SortBy, TreeSort};
 use gpui_kit::{App, BorrowAppContext, Global};
 use std::{
     fs,
@@ -36,6 +38,7 @@ pub struct Session {
     pub mode: String,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
+    pub tree_sort: TreeSort,
     /// Folders expanded in the sidebar.
     pub expanded: Vec<PathBuf>,
 }
@@ -78,6 +81,17 @@ fn parse(text: &str) -> Vec<(PathBuf, Session)> {
                     session.sidebar_width = width;
                 }
             }
+            "sort" => {
+                session.tree_sort = TreeSort {
+                    by: match parts.next() {
+                        Some("created") => SortBy::Created,
+                        Some("modified") => SortBy::Modified,
+                        _ => SortBy::Title,
+                    },
+                    descending: parts.next() == Some("desc"),
+                    folders_first: parts.next() != Some("mixed"),
+                };
+            }
             "active" => session.active = parts.next().and_then(|i| i.parse().ok()),
             "tab" => {
                 if let Some(path) = parts.next() {
@@ -111,6 +125,17 @@ fn format(entries: &[(PathBuf, Session)]) -> String {
             "sidebar\t{}\t{}\n",
             if session.sidebar_open { "open" } else { "closed" },
             session.sidebar_width
+        );
+        let sort = session.tree_sort;
+        let by = match sort.by {
+            SortBy::Title => "title",
+            SortBy::Created => "created",
+            SortBy::Modified => "modified",
+        };
+        text += &format!(
+            "sort\t{by}\t{}\t{}\n",
+            if sort.descending { "desc" } else { "asc" },
+            if sort.folders_first { "folders" } else { "mixed" },
         );
         if let Some(active) = session.active {
             text += &format!("active\t{active}\n");
@@ -183,6 +208,7 @@ mod tests {
                     mode: "split".into(),
                     sidebar_open: false,
                     sidebar_width: 300.,
+                    tree_sort: TreeSort { by: SortBy::Modified, descending: true, folders_first: false },
                     expanded: vec![PathBuf::from("/notes/deep"), PathBuf::from("/notes/deep/er")],
                 },
             ),
@@ -195,6 +221,7 @@ mod tests {
         // Lines before any workspace, and unknown keys, are ignored.
         let parsed = parse("tab\t/stray.md\nworkspace\t/w\nwhat\tever\ntab\t/w/x.md\n");
         assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].1.tree_sort, TreeSort::default());
         assert_eq!(parsed[0].1.tabs, [PathBuf::from("/w/x.md")]);
         assert!(parsed[0].1.pinned.is_empty(), "older sessions have no pinned tabs");
     }

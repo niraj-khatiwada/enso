@@ -274,6 +274,44 @@ fn parse_prefix(line: &str) -> Prefix {
     done(Kind::Plain, 0)
 }
 
+/// Complete an empty block marker when its first content arrives. Waiting
+/// until then lets the user extend `#` to `##`, or type the space explicitly.
+/// Return only the replacement for the incoming text, for a single undo edit.
+pub fn block_input(before: &str, input: &str) -> Option<String> {
+    if input.is_empty() || input.starts_with(char::is_whitespace) {
+        return None;
+    }
+    // A text event may contain several hashes and the first word together.
+    let hashes = input.len() - input.trim_start_matches('#').len();
+    let marker = before.trim_start_matches(' ');
+    if hashes > 0 && before.len() - marker.len() < 4 && marker.bytes().all(|b| b == b'#') {
+        let content = &input[hashes..];
+        return (marker.len() + hashes <= 6 && !content.is_empty() && !content.starts_with(char::is_whitespace))
+            .then(|| format!("{} {content}", &input[..hashes]));
+    }
+    if !before.ends_with(['#', '-', '+', '*', '.', ')', ']', '>']) {
+        return None;
+    }
+    let prefix = parse_prefix(before);
+    if matches!(prefix.kind, Kind::Numbered(..)) && matches!(&before[prefix.len..], "[ ]" | "[x]" | "[X]") {
+        return Some(format!(" {input}"));
+    }
+    if prefix.len != before.len() {
+        return None;
+    }
+    let digit = input.as_bytes()[0].is_ascii_digit();
+    match prefix.kind {
+        Kind::Plain => return None,
+        // Leave room for rules, strong emphasis, signed numbers, decimals and nested quotes.
+        Kind::Bullet(c) if input.starts_with(c) => return None,
+        Kind::Bullet('-' | '+') if digit || input.starts_with('>') => return None,
+        Kind::Numbered(_, '.') if digit => return None,
+        Kind::Quote if input.starts_with('>') => return None,
+        _ => {}
+    }
+    Some(format!(" {input}"))
+}
+
 fn is_list(kind: &Kind) -> bool {
     matches!(kind, Kind::Bullet(_) | Kind::Numbered(..) | Kind::Task(..))
 }
@@ -570,6 +608,23 @@ pub fn indent_list(text: &str, selection: Range<usize>, outdent: bool) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_block_marker_waits_for_content() {
+        for marker in ["#", "######", "  ##", "-", "+", "*", "1.", "42)", "- [ ]", "* [x]", "2. [X]", ">"] {
+            assert_eq!(block_input(marker, "日本語").as_deref(), Some(" 日本語"), "{marker}");
+            assert_eq!(block_input(marker, " "), None, "{marker}");
+        }
+        assert_eq!(block_input("", "##Table").as_deref(), Some("## Table"));
+        assert_eq!(block_input("#", "#Table").as_deref(), Some("# Table"));
+        for (before, input) in [
+            ("#", "#"), ("######", "#"), ("#######", "x"), ("# ", "Title"),
+            ("# Title#", "x"), ("word #", "x"), ("\\#", "x"), ("    #", "x"),
+            ("-", "-"), ("*", "*"), ("-", "5"), ("1.", "5"), (">", ">"), ("-", ">"),
+        ] {
+            assert_eq!(block_input(before, input), None, "{before:?} + {input:?}");
+        }
+    }
 
     /// Apply `edit` to `text`, marking the resulting selection with `|` (a
     /// cursor) or `[`..`]` (a selection).

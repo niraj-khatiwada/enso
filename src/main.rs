@@ -38,7 +38,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState},
-    menu::{ContextMenuExt, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
     popover::Popover,
     resizable::{
@@ -284,10 +284,7 @@ fn quit_all(cx: &mut App) {
 /// One visible line of the file tree.
 struct TreeRow {
     entry: files::Entry,
-    /// For each ancestor below the root, whether it has siblings after it, so
-    /// its thread keeps running down past this row.
-    threads: Vec<bool>,
-    last: bool,
+    depth: usize,
     /// The placeholder for a file or folder being named, not yet on disk.
     pending: bool,
 }
@@ -435,11 +432,7 @@ struct DraggedEntry {
 impl Render for DraggedEntry {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = files::tree_label(&self.path, self.directory);
         h_flex()
             .h(px(TREE_ROW_HEIGHT))
             .px_2()
@@ -536,7 +529,8 @@ struct Enso {
     file_icons: file_icons::Metadata,
     icon_picker: Option<(PathBuf, Entity<file_icons::Picker>)>,
     icon_error: Option<String>,
-    folders: HashMap<PathBuf, Vec<files::Entry>>,
+    folders: HashMap<PathBuf, Arc<[files::Entry]>>,
+    tree_sort: files::TreeSort,
     /// Each listed folder's modified time when it was read: adding, removing
     /// or renaming an entry moves it, which is when the listing is redone.
     folder_stamps: HashMap<PathBuf, std::time::SystemTime>,
@@ -544,6 +538,7 @@ struct Enso {
     mode: Mode,
     previous_mode: Mode,
     error: bool,
+    tree_scroll: ScrollHandle,
     naming: Option<NewEntry>,
     filename: Entity<InputState>,
     /// The tree row last clicked, file or folder; new entries go beside it.
@@ -699,11 +694,13 @@ impl Enso {
             icon_picker: None,
             icon_error: None,
             folders: HashMap::new(),
+            tree_sort: files::TreeSort::default(),
             folder_stamps: HashMap::new(),
             expanded: HashSet::new(),
             mode: Mode::Read,
             previous_mode: Mode::Read,
             error: false,
+            tree_scroll: ScrollHandle::new(),
             naming: None,
             filename,
             selected: None,
@@ -1672,6 +1669,7 @@ impl Enso {
         self.refresh_file_icons(file_icons::reconcile(&path, &[], &[]), cx);
         self.refresh_links(cx);
         self.folders.clear();
+        self.folder_stamps.clear();
         self.expanded.clear();
         self.selected = None;
         self.naming = None;
@@ -1686,8 +1684,8 @@ impl Enso {
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
         });
-        self.load_folder(path.clone(), cx);
-        self.restore_session(path, cx);
+        self.restore_session(path.clone(), cx);
+        self.load_folder(path, cx);
     }
 
     /// Check the open files against the disk every so often. Polling, not
@@ -1743,14 +1741,21 @@ impl Enso {
     /// The folders the sidebar shows (the workspace and every expanded folder
     /// in it) with the stamp each was listed at. Only these are watched:
     /// a collapsed folder is read again when it's opened.
-    fn shown_folders(&self) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+    fn shown_folders(&self) -> Vec<files::FolderWatch> {
         let Some(root) = &self.root else {
             return Vec::new();
         };
         self.expanded
             .iter()
-            .filter(|folder| folder.starts_with(root) && self.folders.contains_key(*folder))
-            .map(|folder| (folder.clone(), self.folder_stamps.get(folder).copied()))
+            .filter(|folder| folder.starts_with(root))
+            .filter_map(|folder| {
+                let entries = self.folders.get(folder)?;
+                Some(files::FolderWatch {
+                    path: folder.clone(),
+                    stamp: self.folder_stamps.get(folder).copied(),
+                    watch_modified: (self.tree_sort.by == files::SortBy::Modified).then(|| entries.clone()),
+                })
+            })
             .collect()
     }
 
@@ -1933,6 +1938,7 @@ impl Enso {
                 .into(),
                 sidebar_open: self.sidebar_open,
                 sidebar_width: f32::from(self.sidebar_width),
+                tree_sort: self.tree_sort,
                 // Sorted: `expanded` is a set, and an unchanged session must
                 // compare equal so it isn't written again.
                 expanded: {
@@ -1961,6 +1967,7 @@ impl Enso {
     /// the tabs once their files are read, in their old order.
     fn restore_session(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         let Some(saved) = session::get(&root, cx) else {
+            self.tree_sort = files::TreeSort::default();
             return;
         };
         let mode = match saved.mode.as_str() {
@@ -1968,9 +1975,9 @@ impl Enso {
             "split" => Mode::Split,
             _ => Mode::Read,
         };
-        // Open or collapsed is one app-wide choice (see `toggle_sidebar`),
-        // not the workspace's; only its width is the workspace's own.
+        // Width and sorting belong to the workspace. Visibility is app-wide.
         self.sidebar_width = px(saved.sidebar_width.clamp(160., 480.));
+        self.tree_sort = saved.tree_sort;
         for folder in &saved.expanded {
             if folder.starts_with(&root) && folder.is_dir() && self.expanded.insert(folder.clone()) {
                 self.load_folder(folder.clone(), cx);
@@ -2107,18 +2114,21 @@ impl Enso {
         let Some(dir) = self.target_dir() else {
             return;
         };
-        if dir != *self.root.as_ref().unwrap() && self.expanded.insert(dir.clone()) {
+        self.start_naming_in(dir, folder, window, cx);
+    }
+
+    fn start_naming_in(&mut self, dir: PathBuf, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.reveal_in_tree(&dir, cx);
+        if Some(&dir) != self.root.as_ref() && self.expanded.insert(dir.clone()) {
             self.load_folder(dir.clone(), cx);
         }
-        let (value, stem) = if folder {
-            ("New Folder", "New Folder".len())
-        } else {
-            ("Untitled.md", "Untitled".len())
-        };
+        let value = if folder { "New Folder" } else { "New Document" };
         self.naming = Some(NewEntry { dir, folder });
         self.filename.update(cx, |s, cx| {
+            s.set_placeholder(value, window, cx);
             s.set_value(value, window, cx);
-            s.set_selected_range(0..stem, cx);
+            s.set_selected_range(0..value.len(), cx);
         });
         self.filename.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -2141,18 +2151,25 @@ impl Enso {
         }
     }
 
+    fn reload_tree(&mut self, cx: &mut Context<Self>) {
+        for path in self.expanded.iter().cloned().collect::<Vec<_>>() {
+            self.load_folder(path, cx);
+        }
+    }
+
     fn load_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let root = self.root.clone();
+        let sort = self.tree_sort;
         let task = cx.background_executor().spawn(async move {
             // Stamped before reading, so a change made while it's read is
             // still seen by the next check.
             let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            (path.clone(), stamp, files::list_folder(&path))
+            (path.clone(), stamp, files::list_folder(&path, sort))
         });
         cx.spawn(async move |this, cx| {
             let (path, stamp, result) = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.root != root {
+                if this.root != root || this.tree_sort != sort {
                     return;
                 }
                 match result {
@@ -2160,7 +2177,7 @@ impl Enso {
                         if let Some(stamp) = stamp {
                             this.folder_stamps.insert(path.clone(), stamp);
                         }
-                        this.folders.insert(path, entries);
+                        this.folders.insert(path, entries.into());
                         cx.notify();
                     }
                     Err(error) => this.message(error.to_string(), true, cx),
@@ -2205,11 +2222,12 @@ impl Enso {
         let created = if folder {
             files::create_folder(&dir, &name)
         } else {
-            files::create_file(&dir, &name)
+            files::create_document(&dir, &name)
         };
         match created {
             Ok(path) => {
                 self.load_folder(dir, cx);
+                self.marked.clear();
                 self.selected = Some(path.clone());
                 if folder {
                     self.focus.focus(window, cx);
@@ -2225,7 +2243,12 @@ impl Enso {
             Err(error) => {
                 // Keep the field open so the name can be corrected.
                 self.naming = Some(NewEntry { dir, folder });
-                self.message(error.to_string(), true, cx);
+                let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    "An item with that name already exists in this folder.".to_string()
+                } else {
+                    error.to_string()
+                };
+                self.toast(ui::toast::error(message), cx);
             }
         }
     }
@@ -2584,15 +2607,12 @@ impl Enso {
     }
 
     fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        // Select the name without its extension, as Finder does.
-        let stem = match name.rfind('.') {
-            Some(dot) if dot > 0 => dot,
-            _ => name.len(),
+        let directory = path.is_dir();
+        let name = files::tree_label(&path, directory);
+        let stem = if directory || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+            name.len()
+        } else {
+            name.rfind('.').filter(|dot| *dot > 0).unwrap_or(name.len())
         };
         self.renaming = Some(path);
         self.rename_input.update(cx, |input, cx| {
@@ -3145,8 +3165,122 @@ impl Enso {
         });
     }
 
-    fn tree_rows(&self, path: &PathBuf, threads: &mut Vec<bool>, rows: &mut Vec<TreeRow>) {
-        let entries = self.folders.get(path).map(Vec::as_slice).unwrap_or_default();
+    fn tree_sort_button(&self, cx: &Context<Self>) -> AnyElement {
+        use files::{SortBy, TreeSort};
+        let sort = self.tree_sort;
+        let weak = cx.entity().downgrade();
+        let icon = if sort.descending { IconName::SortDescending } else { IconName::SortAscending };
+        ui::icon_button("tree-sort", icon, "Sort")
+            .xsmall()
+            .debug_selector(|| "sidebar-sort".into())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                let option = |label: &'static str, checked, next: TreeSort| {
+                    let weak = weak.clone();
+                    // Mirror the checkmark and its gap on the right of each label.
+                    PopupMenuItem::element(move |_, _| div().pr_4().whitespace_nowrap().child(label))
+                        .accessibility_label(label)
+                        .checked(checked)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.tree_sort != next {
+                                    this.tree_sort = next;
+                                    this.reload_tree(cx);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                };
+                for (label, by) in [
+                    ("Title", SortBy::Title),
+                    ("Date Created", SortBy::Created),
+                    ("Date Modified", SortBy::Modified),
+                ] {
+                    menu = menu.item(option(label, sort.by == by, TreeSort { by, ..sort }));
+                }
+                menu.separator()
+                    .item(option("Ascending", !sort.descending, TreeSort { descending: false, ..sort }))
+                    .item(option("Descending", sort.descending, TreeSort { descending: true, ..sort }))
+                    .separator()
+                    .item(option("Folders First", sort.folders_first, TreeSort { folders_first: !sort.folders_first, ..sort }))
+            })
+            .into_any_element()
+    }
+
+    fn tree_menu(
+        weak: WeakEntity<Self>, menu_path: PathBuf, directory: bool, renaming: bool,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone {
+        move |mut menu, _, cx| {
+            if renaming { return menu; }
+            // Both menu triggers select the row without opening it.
+            let _ = weak.update(cx, |this, cx| {
+                if this.selected.as_ref() != Some(&menu_path)
+                    && !(this.marked.len() > 1 && this.marked.contains(&menu_path))
+                {
+                    this.marked.clear();
+                    this.selected = Some(menu_path.clone());
+                    cx.notify();
+                }
+            });
+            if directory {
+                for (label, icon, folder) in [
+                    ("New Document", IconName::File, false),
+                    ("New Folder", IconName::Folder, true),
+                ] {
+                    let weak = weak.clone();
+                    let dir = menu_path.clone();
+                    menu = menu.item(PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.start_naming_in(dir.clone(), folder, window, cx));
+                    }));
+                }
+                menu = menu.item(PopupMenuItem::separator());
+            }
+            let reveal = if cfg!(target_os = "macos") {
+                "Show in Finder"
+            } else {
+                "Show in File Explorer"
+            };
+            menu.item(
+                PopupMenuItem::new(reveal)
+                    .icon(IconName::FolderOpen)
+                    .on_click({
+                        let path = menu_path.clone();
+                        move |_, _, cx| cx.reveal_path(&path)
+                    }),
+            )
+            // As in Finder: everyday actions together, one
+            // separator setting off the destructive one.
+            .item(
+                PopupMenuItem::new("Rename")
+                    .icon(IconName::Pencil)
+                    .on_click({
+                        let weak = weak.clone();
+                        let path = menu_path.clone();
+                        move |_, window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.start_rename(path.clone(), window, cx)
+                            });
+                        }
+                    }),
+            )
+            .item(PopupMenuItem::separator())
+            .item(
+                PopupMenuItem::new("Delete")
+                    .icon(IconName::Trash)
+                    .on_click({
+                        let weak = weak.clone();
+                        let path = menu_path.clone();
+                        move |_, window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.delete_entries(this.selection_with(&path), window, cx)
+                            });
+                        }
+                    }),
+            )
+        }
+    }
+
+    fn tree_rows(&self, path: &PathBuf, depth: usize, rows: &mut Vec<TreeRow>) {
+        let entries = self.folders.get(path).map(AsRef::as_ref).unwrap_or_default();
         // A new entry is named in place, at the top of the folder it goes in.
         if let Some(NewEntry { dir, folder }) = &self.naming
             && dir == path
@@ -3155,24 +3289,20 @@ impl Enso {
                 entry: files::Entry {
                     path: dir.join(".enso-new-entry"),
                     directory: *folder,
+                    date: None,
                 },
-                threads: threads.clone(),
-                last: entries.is_empty(),
+                depth,
                 pending: true,
             });
         }
-        for (i, entry) in entries.iter().enumerate() {
-            let last = i + 1 == entries.len();
+        for entry in entries {
             rows.push(TreeRow {
                 entry: entry.clone(),
-                threads: threads.clone(),
-                last,
+                depth,
                 pending: false,
             });
             if entry.directory && self.expanded.contains(&entry.path) {
-                threads.push(!last);
-                self.tree_rows(&entry.path, threads, rows);
-                threads.pop();
+                self.tree_rows(&entry.path, depth + 1, rows);
             }
         }
     }
@@ -3183,7 +3313,7 @@ impl Render for Enso {
         self.wiki_frame(window, cx);
         self.save_session(cx);
         // The first click's file load may finish after the second starts renaming.
-        if std::mem::take(&mut self.refocus) && self.renaming.is_none() {
+        if std::mem::take(&mut self.refocus) && self.renaming.is_none() && self.naming.is_none() {
             let focus = self
                 .active
                 .filter(|index| self.mode != Mode::Read || !self.documents[*index].markdown)
@@ -3193,7 +3323,10 @@ impl Render for Enso {
         }
         let mut rows = Vec::new();
         if let Some(root) = &self.root {
-            self.tree_rows(root, &mut Vec::new(), &mut rows);
+            self.tree_rows(root, 0, &mut rows);
+            if self.naming.is_some() && let Some(index) = rows.iter().position(|row| row.pending) {
+                self.tree_scroll.scroll_to_item(index);
+            }
         }
         let theme = cx.theme().clone();
         let backdrop = backdrop_visible(window, cx);
@@ -3676,8 +3809,6 @@ impl Render for Enso {
             })
             .child(
                 h_flex()
-                    // The workspace folder sits further left than the tree, so
-                    // the tree's threads read as hanging from it.
                     .pl_2()
                     // Same right inset as the tree below, so the buttons end
                     // where a row's highlight does.
@@ -3706,16 +3837,11 @@ impl Render for Enso {
                                 row.child(
                                     ui::icon_button("refresh", IconName::RefreshCw, "Refresh folder")
                                         .xsmall()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let paths: Vec<_> =
-                                                this.expanded.iter().cloned().collect();
-                                            for path in paths {
-                                                this.load_folder(path, cx);
-                                            }
-                                        })),
+                                        .on_click(cx.listener(|this, _, _, cx| this.reload_tree(cx))),
                                 )
+                                .child(self.tree_sort_button(cx))
                                 .child(
-                                    ui::icon_button("new", IconName::Plus, "New File")
+                                    ui::icon_button("new", IconName::Plus, "New Document")
                                         .xsmall()
                                         .on_click(
                                             cx.listener(|this, _, w, cx| this.new_file(w, cx)),
@@ -3727,6 +3853,7 @@ impl Render for Enso {
             .child(
                 v_flex()
                     .id("files")
+                    .track_scroll(&self.tree_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -3758,84 +3885,22 @@ impl Render for Enso {
                         })
                     })
                     .children(rows.into_iter().enumerate().map(|(i, row)| {
-                        let TreeRow {
-                            entry,
-                            threads,
-                            last,
-                            pending,
-                        } = row;
+                        let TreeRow { entry, depth, pending } = row;
                         let path = entry.path.clone();
-                        let menu_path = path.clone();
                         let expanded = self.expanded.contains(&path);
                         let active = highlighted.as_ref() == Some(&path)
                             || (self.marked.len() > 1 && self.marked.contains(&path));
                         // Cut, waiting to be pasted somewhere.
                         let cut = self.copied_files.as_ref().is_some_and(|c| c.cut && c.paths.contains(&path));
-                        let label = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        // Tree threads use the text color, faded: light lines on
-                        // dark, dark lines on light, and visible over the tint.
-                        let line = theme.foreground.opacity(0.25);
-                        let half = px(TREE_INDENT / 2.);
-                        let mid = px(TREE_ROW_HEIGHT / 2.);
-                        let depth = threads.len();
+                        let label = files::tree_label(&path, entry.directory);
+                        let indent = px(TREE_INDENT * depth as f32);
                         let renaming = pending || self.renaming.as_ref() == Some(&path);
+                        let menu = Self::tree_menu(cx.entity().downgrade(), path.clone(), entry.directory, renaming);
                         let name_input = if pending {
                             self.filename.clone()
                         } else {
                             self.rename_input.clone()
                         };
-                        // Threads: every row hangs off the workspace root. A
-                        // straight line for each ancestor that continues below,
-                        // and a rounded elbow into this row.
-                        let guides = (0..=depth).map(|level| {
-                            let own = level == depth;
-                            let continues = threads.get(level).copied().unwrap_or(false);
-                            div()
-                                .relative()
-                                .flex_shrink_0()
-                                .w(px(TREE_INDENT + if own { 4. } else { 0. }))
-                                .h_full()
-                                .when(!own && continues, |col| {
-                                    col.child(
-                                        div()
-                                            .absolute()
-                                            .left(half)
-                                            .top_0()
-                                            .bottom_0()
-                                            .border_l_1()
-                                            .border_color(line),
-                                    )
-                                })
-                                .when(own, |col| {
-                                    col.child(
-                                        div()
-                                            .absolute()
-                                            .left(half)
-                                            .top_0()
-                                            .w(half + px(4.))
-                                            .h(mid)
-                                            .border_l_1()
-                                            .border_b_1()
-                                            .rounded_bl(px(6.))
-                                            .border_color(line),
-                                    )
-                                    .when(!last, |col| {
-                                        col.child(
-                                            div()
-                                                .absolute()
-                                                .left(half)
-                                                .top(mid)
-                                                .bottom_0()
-                                                .border_l_1()
-                                                .border_color(line),
-                                        )
-                                    })
-                                })
-                        });
                         let muted = theme.muted_foreground;
                         // A drop on a folder lands in it; on a file, beside it.
                         let drop_dir = if entry.directory {
@@ -3847,7 +3912,7 @@ impl Render for Enso {
                         h_flex()
                             .id(("file", i))
                             .relative()
-                            .when(!pending, |row| {
+                            .when(!renaming, |row| {
                                 row.on_drag(
                                     DraggedEntry {
                                         path: path.clone(),
@@ -3892,8 +3957,8 @@ impl Render for Enso {
                             )
                             .h(px(TREE_ROW_HEIGHT))
                             .w_full()
-                            .pl_1()
-                            .pr_2()
+                            .pl(indent + px(8.))
+                            .pr_1()
                             .items_center()
                             .rounded_md()
                             .cursor_pointer()
@@ -3902,14 +3967,12 @@ impl Render for Enso {
                             .when(cut, |row| row.opacity(0.5))
                             .when(!active && !renaming, |row| row.text_color(muted))
                             .group("tree-row")
-                            // Selection and hover start where the indent guides
-                            // end, at the row's icon, and run to its end.
                             .child(
                                 div()
                                     .absolute()
                                     .top_0()
                                     .bottom_0()
-                                    .left(px(8. + TREE_INDENT * (depth + 1) as f32))
+                                    .left(indent)
                                     .right_0()
                                     .rounded_md()
                                     .when(active || renaming, |fill| fill.bg(selected_bg))
@@ -3919,8 +3982,6 @@ impl Render for Enso {
                                         })
                                     }),
                             )
-                            .children(guides)
-                            .child(div().w(px(4.)).flex_shrink_0())
                             .child(if entry.directory {
                                 div().debug_selector(|| "sidebar-folder-icon".into()).w(px(16.)).h(px(16.)).flex_shrink_0().mr_1p5()
                                     .child(Icon::new(if expanded { IconName::FolderOpen } else { IconName::Folder }).size_4().text_color(muted)).into_any_element()
@@ -3934,9 +3995,26 @@ impl Render for Enso {
                                     div()
                                         .id(("file-name", i))
                                         .debug_selector(move || if entry.directory { "sidebar-folder-name".into() } else { "sidebar-file-name".into() })
+                                        .flex_1()
                                         .min_w_0()
                                         .truncate()
                                         .child(label),
+                                )
+                            })
+                            .when(!renaming, |row| {
+                                row.child(
+                                    div()
+                                        .id(("tree-menu-trigger", i))
+                                        .debug_selector(move || if entry.directory { "sidebar-folder-menu".into() } else { "sidebar-file-menu".into() })
+                                        .flex_shrink_0()
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .child(
+                                            ui::icon_button(("tree-menu", i), IconName::Ellipsis, "More actions")
+                                                .xsmall()
+                                                .opacity(0.)
+                                                .group_hover("tree-row", |s| s.opacity(1.))
+                                                .dropdown_menu_with_anchor(Anchor::TopRight, menu.clone()),
+                                        ),
                                 )
                             })
                             .when(renaming, |row| {
@@ -3948,6 +4026,9 @@ impl Render for Enso {
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
+                                        // The input emits PressEnter and bubbles Enter. Consume
+                                        // it here so the platform cannot replace a selected default.
+                                        .on_action(|_: &gpui_kit::component::input::Enter, _, cx| cx.stop_propagation())
                                         .capture_key_down(cx.listener(
                                             move |this, event: &KeyDownEvent, window, cx| {
                                                 if event.keystroke.key == "escape" {
@@ -4005,66 +4086,7 @@ impl Render for Enso {
                                     this.open_path(path.clone(), w, cx);
                                 }
                             }))
-                            .context_menu({
-                                let weak = cx.entity().downgrade();
-                                move |menu, _, cx| {
-                                    if pending {
-                                        return menu;
-                                    }
-                                    // Right-clicking a row selects it, as in Finder.
-                                    let _ = weak.update(cx, |this, cx| {
-                                        if this.selected.as_ref() != Some(&menu_path)
-                                            && !(this.marked.len() > 1 && this.marked.contains(&menu_path))
-                                        {
-                                            this.marked.clear();
-                                            this.selected = Some(menu_path.clone());
-                                            cx.notify();
-                                        }
-                                    });
-                                    let reveal = if cfg!(target_os = "macos") {
-                                        "Show in Finder"
-                                    } else {
-                                        "Show in File Explorer"
-                                    };
-                                    menu.item(
-                                        PopupMenuItem::new(reveal)
-                                            .icon(IconName::FolderOpen)
-                                            .on_click({
-                                                let path = menu_path.clone();
-                                                move |_, _, cx| cx.reveal_path(&path)
-                                            }),
-                                    )
-                                    // As in Finder: everyday actions together, one
-                                    // separator setting off the destructive one.
-                                    .item(
-                                        PopupMenuItem::new("Rename")
-                                            .icon(IconName::Pencil)
-                                            .on_click({
-                                                let weak = weak.clone();
-                                                let path = menu_path.clone();
-                                                move |_, window, cx| {
-                                                    let _ = weak.update(cx, |this, cx| {
-                                                        this.start_rename(path.clone(), window, cx)
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .item(PopupMenuItem::separator())
-                                    .item(
-                                        PopupMenuItem::new("Delete")
-                                            .icon(IconName::Trash)
-                                            .on_click({
-                                                let weak = weak.clone();
-                                                let path = menu_path.clone();
-                                                move |_, window, cx| {
-                                                    let _ = weak.update(cx, |this, cx| {
-                                                        this.delete_entries(this.selection_with(&path), window, cx)
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                }
-                            })
+                            .context_menu(menu)
                     }))
                     // The space below the rows: a click there selects nothing,
                     // so a paste or a new file goes in the workspace itself.
@@ -4355,6 +4377,7 @@ impl Render for Enso {
         }
         // The tab strip and view buttons: in Enso's title bar on macOS and
         // Windows, a bar of the same shape under the native one on Linux.
+        let show_document_header = self.active.is_some() && !focusing;
         let document_header = h_flex()
             .h(px(44.))
             // Fills the title bar's width beside the toggle; as a row of the
@@ -4526,11 +4549,11 @@ impl Render for Enso {
                                 ),
                         )
                         .child(div().flex_shrink_0().w(px(header_offset)))
-                        .when(!focusing, |bar| bar.child(document_header)),
+                        .when(show_document_header, |bar| bar.child(document_header)),
                 ));
             (Some(titlebar.into_any_element()), None)
         } else {
-            (None, (!focusing).then(|| document_header.into_any_element()))
+            (None, show_document_header.then(|| document_header.into_any_element()))
         };
         let stats = self
             .active
@@ -4698,11 +4721,12 @@ impl Render for Enso {
                                 .min_w_0()
                                 .h_full()
                                 .bg(content_background(window, cx))
-                                // Room for the floating title bar; its bottom
-                                // border stops at the sidebar.
-                                .when(custom_titlebar.is_some(), |view| {
+                                // With no tabs the empty workspace extends under
+                                // the transparent window controls, without a divider.
+                                .when(custom_titlebar.is_some() && self.active.is_some(), |view| {
                                     view.child(
                                         div()
+                                            .debug_selector(|| "document-header-spacer".into())
                                             .h(px(TITLEBAR_HEIGHT))
                                             .flex_shrink_0()
                                             .border_b_1()
@@ -5749,6 +5773,85 @@ mod transition_tests {
     }
 
     #[gpui_kit::test]
+    fn tree_sort_menu_applies_to_siblings_and_restores_per_workspace(cx: &mut TestAppContext) {
+        use crate::files::{SortBy, TreeSort};
+        use gpui_kit::{Modifiers, VisualTestContext};
+        use std::{fs, time::{Duration, UNIX_EPOCH}};
+        let root = std::env::temp_dir().join(format!("enso-tree-sort-{}", std::process::id()));
+        let nested = root.join("Middle");
+        fs::create_dir_all(&nested).unwrap();
+        let stamp = |path, day| {
+            fs::File::options().write(true).open(path).unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + day * 86400)).unwrap();
+        };
+        for dir in [&root, &nested] {
+            for (name, day) in [("alpha.md", 2_u64), ("Zulu.md", 1)] {
+                fs::write(dir.join(name), "").unwrap();
+                stamp(dir.join(name), day);
+            }
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::session::Sessions::default());
+        });
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.open_folder(root.clone(), cx);
+                app.expanded.insert(nested.clone());
+                app.load_folder(nested.clone(), cx);
+                app.sidebar_open = true;
+                app
+            })
+        });
+        for _ in 0..3 { draw(cx, handle); }
+        let names = |cx: &mut TestAppContext, dir: &PathBuf| cx.update(|cx| {
+            view.read(cx).folders[dir].iter().map(|e| crate::files::tree_label(&e.path, e.directory)).collect::<Vec<_>>()
+        });
+        let choose = |cx: &mut TestAppContext, keys: &str| {
+            let mut visual = VisualTestContext::from_window(handle, cx);
+            let pos = visual.debug_bounds("sidebar-sort").unwrap().center();
+            visual.simulate_click(pos, Modifiers::none());
+            for _ in 0..3 { draw(cx, handle); }
+            cx.simulate_keystrokes(handle, keys);
+            for _ in 0..2 { draw(cx, handle); }
+            cx.update(|cx| view.read(cx).tree_sort)
+        };
+        assert_eq!(names(cx, &root), ["Middle", "alpha", "Zulu"]);
+        assert!(choose(cx, "up up enter").descending);
+        assert_eq!(names(cx, &root), ["Middle", "Zulu", "alpha"]);
+        assert_eq!(names(cx, &nested), ["Zulu", "alpha"]);
+        assert!(!choose(cx, "up enter").folders_first);
+        assert_eq!(names(cx, &root), ["Zulu", "Middle", "alpha"]);
+        cx.update(|cx| view.update(cx, |app, _| {
+            app.selected = Some(root.join("Zulu.md"));
+            assert!(app.pick_row(&root.join("alpha.md"), true, false));
+            assert_eq!(app.marked, [root.join("Zulu.md"), nested.clone(), root.join("alpha.md")]);
+        }));
+        assert_eq!(choose(cx, "down down enter").by, SortBy::Created);
+        assert_eq!(choose(cx, "down down down enter").by, SortBy::Modified);
+        assert_eq!(names(cx, &nested), ["alpha", "Zulu"]);
+        let saved = choose(cx, "up up up enter");
+        assert_eq!(saved, TreeSort { by: SortBy::Modified, descending: false, folders_first: false });
+        assert_eq!(names(cx, &nested), ["Zulu", "alpha"]);
+        stamp(nested.join("Zulu.md"), 3);
+        cx.executor().advance_clock(Duration::from_millis(1600));
+        cx.run_until_parked();
+        assert_eq!(names(cx, &nested), ["alpha", "Zulu"]);
+        cx.update(|cx| view.update(cx, |app, cx| {
+            app.open_folder(nested.clone(), cx);
+            assert_eq!(app.tree_sort, TreeSort::default());
+            app.open_folder(root.clone(), cx);
+            assert_eq!(app.tree_sort, saved);
+        }));
+        draw(cx, handle);
+        assert_eq!(names(cx, &nested), ["alpha", "Zulu"]);
+        assert_eq!(choose(cx, "down enter").by, SortBy::Title);
+        assert_eq!(names(cx, &root), ["alpha", "Middle", "Zulu"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn the_sidebar_follows_files_added_and_removed_outside_enso(cx: &mut TestAppContext) {
         cx.update(|cx| { gpui_kit::init(cx); bind_view_keys(cx); });
         let root = std::env::temp_dir().join(format!("enso-watch-{}", std::process::id()));
@@ -6529,6 +6632,60 @@ mod transition_tests {
     }
 
     #[gpui_kit::test]
+    fn live_backspace_stays_below_stacked_images(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let path = std::env::temp_dir().join(format!("enso-backspace-{}.png", std::process::id()));
+        image::RgbImage::new(100, 1200).save(&path).unwrap();
+        let first = format!("Before\n\n![first]({})", path.display());
+        let stack = format!("{first}\n<img src=\"{}\" width=\"50%\" />", path.display());
+        let source = format!("{stack}\n\n\n\n");
+        let (handle, _view, live, editor) = open_live(cx, &source, source.len());
+        let scroll = |cx: &mut TestAppContext| cx.update(|cx| live.read(cx).scroll_for_test().y);
+        let text = |cx: &mut TestAppContext| cx.update(|cx| editor.read(cx).value().to_string());
+        let caret = |cx: &mut TestAppContext| cx.update(|cx| live.read(cx).caret_for_test());
+        let (undo, redo) = if cfg!(target_os = "macos") { ("cmd-z", "cmd-shift-z") } else { ("ctrl-z", "ctrl-y") };
+        for _ in 0..3 { draw(cx, handle); }
+        assert!(scroll(cx) < -px(500.), "the text above the images should be offscreen");
+        for remaining in (0..4).rev() {
+            let before = scroll(cx);
+            cx.simulate_keystrokes(handle, "backspace");
+            for _ in 0..3 { draw(cx, handle); }
+            assert_eq!(text(cx), format!("{stack}{}", "\n".repeat(remaining)));
+            assert_eq!(caret(cx), Some(stack.len() + remaining));
+            assert!((scroll(cx) - before).abs() < px(50.), "a single row must not scroll past the images");
+        }
+        cx.simulate_keystrokes(handle, undo);
+        draw(cx, handle);
+        assert_eq!(text(cx), source);
+        assert_eq!(caret(cx), Some(source.len()));
+        cx.simulate_keystrokes(handle, redo);
+        draw(cx, handle);
+        assert_eq!(text(cx), stack);
+        assert_eq!(caret(cx), Some(stack.len()));
+        // The virtual row under the image is still a safe place to type.
+        cx.simulate_input(handle, "Caption");
+        draw(cx, handle);
+        assert_eq!(text(cx), format!("{stack}\nCaption"));
+        cx.simulate_keystrokes(handle, undo);
+        draw(cx, handle);
+        assert_eq!(text(cx), stack);
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
+        assert_eq!(text(cx), stack);
+        assert_eq!(cx.update(|cx| live.read(cx).picked_for_test()), Some(first.len() + 1));
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
+        assert_eq!(text(cx), first);
+        assert_eq!(caret(cx), Some(first.len()));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn live_preview_edits_around_footnotes_and_math(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -7249,6 +7406,15 @@ mod transition_tests {
         let narrower = (f32::from(rect.size.width) - 100.).round() as i32;
         let written: i32 = text(cx).split("width=\"").nth(1).and_then(|w| w.split('"').next()).and_then(|w| w.parse().ok()).unwrap_or(-1);
         assert!((written - narrower).abs() <= 1, "{} vs {narrower}", text(cx));
+        let on = cx.update(|cx| live.read(cx).image_point_for_test()).unwrap();
+        visual.simulate_mouse_move(on, None, Default::default());
+        for _ in 0..2 { draw(cx, handle); }
+        let reset = visual.debug_bounds("image-full-width-button").unwrap().center();
+        visual.simulate_mouse_move(reset, None, Default::default());
+        visual.simulate_click(reset, Default::default());
+        for _ in 0..2 { draw(cx, handle); }
+        assert_eq!(text(cx), "Text <img src=\"a.png\" alt=\"p\" width=\"100%\" /> here\n");
+        assert!(visual.debug_bounds("image-full-width-button").is_none());
         cx.update_window(handle, |_, window, cx| {
             let focus = live.read(cx).focus.clone();
             window.focus(&focus, cx);
@@ -8186,9 +8352,16 @@ mod transition_tests {
         });
         // (source, where the caret is, key, the note after, where the caret ends)
         let cases = [
-            ("- [ ] a\n- [ ] \n", "- [ ] a\n- [ ] ".len(), "backspace", "- [ ] a\n", "- [ ] a".len()),
+            ("- [ ] a\n- [ ] \n", "- [ ] a\n- [ ] ".len(), "backspace", "- [ ] a\n\n", "- [ ] a\n".len()),
+            ("- [x]\n- [ ] b", "- [x]".len(), "backspace", "\n- [ ] b", 0),
+            ("- a\n- [X] \n- b", "- a\n- [X] ".len(), "backspace", "- a\n\n- b", "- a\n".len()),
+            ("- [ ]", 5, "backspace", "", 0),
+            ("- [x] a\n  - [ ] ", "- [x] a\n  - [ ] ".len(), "backspace", "- [x] a\n", "- [x] a\n".len()),
+            ("> - [ ] ", "> - [ ] ".len(), "backspace", "> ", 2),
             ("Text\n\n# \n", "Text\n\n# ".len(), "backspace", "Text\n\n", "Text".len()),
             ("Para\n\n```\n\n```\n", "Para\n\n```\n".len(), "backspace", "Para\n\n", "Para".len()),
+            ("Before\n![a](a.png)\n\nCaption", "Before\n![a](a.png)\n".len(), "backspace",
+                "Before\n![a](a.png)\nCaption", "Before\n![a](a.png)\n".len()),
             ("- a\n- \n- b\n", "- a\n- ".len(), "delete", "- a\n- b\n", "- a\n- ".len()),
         ];
         for (source, at, key, expected, caret) in cases {
@@ -8721,6 +8894,130 @@ mod transition_tests {
         }).unwrap();
         draw(cx, handle);
         (handle, view, live, editor)
+    }
+
+    #[gpui_kit::test]
+    fn live_backspace_clears_only_the_empty_checkbox_on_its_row(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let previous = "# Table Pro\n- [ ] Well hello";
+        let (handle, _view, live, editor) = open_live(cx, previous, previous.len());
+        let text = |cx: &mut TestAppContext| cx.update(|cx| editor.read(cx).value().to_string());
+        let caret = |cx: &mut TestAppContext| cx.update(|cx| live.read(cx).caret_for_test().unwrap());
+        let bounds = |cx: &mut TestAppContext| cx.update(|cx| live.read(cx).caret_bounds_for_test().unwrap());
+        cx.simulate_keystrokes(handle, "enter");
+        draw(cx, handle);
+        let task = format!("{previous}\n- [ ] ");
+        let blank = format!("{previous}\n");
+        assert_eq!(text(cx), task);
+        let checkbox = bounds(cx);
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
+        assert_eq!(text(cx), blank);
+        assert_eq!(caret(cx), blank.len());
+        let empty = bounds(cx);
+        assert!(empty.left() < checkbox.left());
+        assert!((empty.center().y - checkbox.center().y).abs() < px(2.), "{checkbox:?} -> {empty:?}");
+
+        let (undo, redo) = if cfg!(target_os = "macos") { ("cmd-z", "cmd-shift-z") } else { ("ctrl-z", "ctrl-y") };
+        cx.simulate_keystrokes(handle, undo);
+        draw(cx, handle);
+        assert_eq!(text(cx), task);
+        assert_eq!(caret(cx), task.len());
+        cx.simulate_keystrokes(handle, redo);
+        draw(cx, handle);
+        assert_eq!(text(cx), blank);
+        assert_eq!(caret(cx), blank.len());
+        cx.simulate_input(handle, "Next");
+        draw(cx, handle);
+        assert_eq!(text(cx), format!("{blank}Next"));
+        let row = cx.update(|cx| live.read(cx).text_bounds_for_test(blank.len()));
+        assert_eq!(row.left(), empty.left());
+        assert!((bounds(cx).center().y - empty.center().y).abs() < px(2.));
+        cx.simulate_keystrokes(handle, undo);
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
+        assert_eq!(text(cx), previous);
+        assert_eq!(caret(cx), previous.len());
+    }
+
+    #[gpui_kit::test]
+    fn live_block_markers_keep_their_format_when_typing(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let table = "\n| A | B |\n| --- | --- |\n| x | y |\n";
+        for marker in ["#", "##", "### ", "####", "#####", "######", "-", "+", "*", "1.", "2)", "- [ ]", "- [x]", ">"] {
+            let (handle, view, live, editor) = open_live(cx, table, 0);
+            if marker == "#" {
+                cx.update_window(handle, |_, window, cx| {
+                    view.update(cx, |app, cx| app.set_mode(Mode::Split, window, cx));
+                }).unwrap();
+                draw(cx, handle);
+                cx.run_until_parked();
+                cx.update_window(handle, |_, window, cx| {
+                    window.focus(&live.read(cx).focus.clone(), cx);
+                    live.update(cx, |page, _| page.set_caret_for_test(0));
+                }).unwrap();
+                draw(cx, handle);
+            }
+            let source = |cx: &mut TestAppContext| cx.update(|cx| editor.read(cx).value().to_string());
+            let bounds = |cx: &mut TestAppContext| cx.update(|cx| live.read(cx).caret_bounds_for_test().unwrap_or_else(|| panic!("{marker}")));
+            for c in marker.chars() {
+                cx.simulate_input(handle, &c.to_string());
+                draw(cx, handle);
+            }
+            assert_eq!(source(cx), format!("{marker}{table}"));
+            assert_eq!(cx.update(|cx| live.read(cx).caret_in_active()), Some(0), "{marker}");
+            let before = bounds(cx);
+            cx.update(|cx| live.update(cx, |page, cx| page.commit_tx(cx)));
+            for c in "Table".chars() {
+                cx.simulate_input(handle, &c.to_string());
+                draw(cx, handle);
+            }
+            let line = format!("{} Table", marker.trim_end());
+            assert_eq!(source(cx), format!("{line}{table}"), "{marker}");
+            assert_eq!(cx.update(|cx| live.read(cx).caret_for_test()), Some(line.len()), "{marker}");
+            assert_eq!(cx.update(|cx| live.read(cx).caret_in_active()), Some(5), "{marker}");
+            let after = bounds(cx);
+            assert_eq!((before.top(), before.size.height), (after.top(), after.size.height), "{marker}");
+            let cell = |c: char| cx.update(|cx| live.read(cx).text_bounds_for_test(line.len() + table.find(c).unwrap()));
+            assert!(cell('A').left() < cell('B').left(), "table after {marker}");
+            let (undo, redo) = if cfg!(target_os = "macos") { ("cmd-z", "cmd-shift-z") } else { ("ctrl-z", "ctrl-y") };
+            cx.simulate_keystrokes(handle, undo);
+            draw(cx, handle);
+            assert_eq!(source(cx), format!("{marker}{table}"));
+            cx.simulate_keystrokes(handle, redo);
+            draw(cx, handle);
+            assert_eq!(source(cx), format!("{line}{table}"));
+            cx.update_window(handle, |_, window, _| window.remove_window()).unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_block_markers_stay_literal_in_code_cells_and_running_text(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        for (before, after) in [("~~~\n", "\n~~~"), ("| ", " |\n| --- |"), ("Tag ", ""), ("\\", "")] {
+            let (handle, _view, _live, editor) = open_live(cx, &format!("{before}{after}"), before.len());
+            cx.simulate_input(handle, "#");
+            cx.simulate_input(handle, "Table");
+            draw(cx, handle);
+            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), format!("{before}#Table{after}"));
+            cx.update_window(handle, |_, window, _| window.remove_window()).unwrap();
+        }
     }
 
     #[gpui_kit::test]
@@ -10321,6 +10618,7 @@ mod transition_tests {
 
     #[gpui_kit::test]
     fn close_file_with_no_tabs_closes_the_window(cx: &mut TestAppContext) {
+        use gpui_kit::VisualTestContext;
         cx.update(|cx| {
             gpui_kit::init(cx);
             bind_view_keys(cx);
@@ -10333,10 +10631,15 @@ mod transition_tests {
             })
         });
         draw(cx, handle);
+        let mut visual = VisualTestContext::from_window(handle, cx);
+        assert!(visual.debug_bounds("document-menu-trigger").is_some());
+        assert_eq!(visual.debug_bounds("document-header-spacer").is_some(), super::CUSTOM_TITLEBAR);
         // The first press closes the tab, the window stays.
         cx.simulate_keystrokes(handle, if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" });
-        cx.run_until_parked();
+        draw(cx, handle);
         assert!(cx.update(|cx| cx.windows().contains(&handle)));
+        assert!(visual.debug_bounds("document-menu-trigger").is_none());
+        assert!(visual.debug_bounds("document-header-spacer").is_none());
         // With no tabs left, the next one closes the window.
         cx.simulate_keystrokes(handle, if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" });
         cx.run_until_parked();
@@ -10393,6 +10696,87 @@ mod transition_tests {
             let text = view.read(cx).documents[4].preview.read(cx).rendered_text();
             assert!(text.as_str().contains("Note 4"), "{:?}", text.as_str());
         });
+    }
+
+    #[gpui_kit::test]
+    fn tree_menus_create_inside_the_clicked_folder(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, VisualTestContext};
+        let root = std::env::temp_dir().join(format!("enso-tree-menu-{}", std::process::id()));
+        let folder = root.join("Notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(root.join("sample.md"), "Original").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.open_folder(root.clone(), cx);
+                app.sidebar_open = true;
+                app
+            })
+        });
+        for _ in 0..3 { draw(cx, handle); }
+        let open = |cx: &mut TestAppContext, selector: &'static str, button| {
+            let mut visual = VisualTestContext::from_window(handle, cx);
+            let pos = visual.debug_bounds(selector).unwrap().center();
+            visual.simulate_mouse_move(pos, None, Modifiers::none());
+            visual.simulate_mouse_down(pos, button, Modifiers::none());
+            visual.simulate_mouse_up(pos, button, Modifiers::none());
+            for _ in 0..3 { draw(cx, handle); }
+        };
+        let draft = |cx: &mut TestAppContext| cx.update_window(handle, |_, window, cx| {
+            let app = view.read(cx);
+            assert!(app.expanded.contains(&folder));
+            assert_eq!(app.naming.as_ref().unwrap().dir, folder);
+            assert!(app.filename.focus_handle(cx).is_focused(window));
+            app.filename.read(cx).value().to_string()
+        }).unwrap();
+        open(cx, "sidebar-file-menu", MouseButton::Left);
+        assert!(cx.update(|cx| view.read(cx).documents.is_empty()));
+        cx.simulate_keystrokes(handle, "down down enter");
+        draw(cx, handle);
+        assert_eq!(cx.update(|cx| view.read(cx).renaming.clone()), Some(root.join("sample.md")));
+        assert_eq!(cx.update(|cx| view.read(cx).rename_input.read(cx).value().to_string()), "sample");
+        cx.simulate_keystrokes(handle, "escape");
+        draw(cx, handle);
+        open(cx, "sidebar-folder-menu", MouseButton::Left);
+        assert!(!cx.update(|cx| view.read(cx).expanded.contains(&folder)));
+        cx.simulate_keystrokes(handle, "down down enter");
+        draw(cx, handle);
+        assert_eq!(draft(cx), "New Folder");
+        cx.simulate_keystrokes(handle, "escape");
+        draw(cx, handle);
+        assert!(cx.update(|cx| view.read(cx).naming.is_none()));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        open(cx, "sidebar-folder-name", MouseButton::Right);
+        cx.simulate_keystrokes(handle, "down enter");
+        draw(cx, handle);
+        assert_eq!(draft(cx), "New Document");
+        cx.simulate_keystrokes(handle, "backspace enter");
+        draw(cx, handle);
+        assert_eq!(draft(cx), "");
+        cx.simulate_input(handle, "bad/name");
+        cx.simulate_keystrokes(handle, "enter");
+        draw(cx, handle);
+        assert_eq!(draft(cx), "bad/name");
+        cx.simulate_keystrokes(handle, if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
+        cx.simulate_input(handle, "Ideas");
+        cx.simulate_keystrokes(handle, "enter");
+        draw(cx, handle);
+        assert!(folder.join("Ideas.md").is_file());
+        assert_eq!(cx.update(|cx| view.read(cx).documents.len()), 1);
+        open(cx, "sidebar-folder-menu", MouseButton::Left);
+        cx.simulate_keystrokes(handle, "down down enter");
+        draw(cx, handle);
+        assert_eq!(draft(cx), "New Folder");
+        cx.simulate_keystrokes(handle, "enter");
+        draw(cx, handle);
+        assert!(folder.join("New Folder").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]

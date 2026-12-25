@@ -56,10 +56,18 @@ fn unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 fn attributes(tag: &str) -> HashMap<String, String> {
+    let mut result = HashMap::new();
+    visit_attributes(tag, |name, _, value| {
+        result.insert(name.to_ascii_lowercase(), unescape(value));
+    });
+    result
+}
+
+fn visit_attributes(tag: &str, mut visit: impl FnMut(&str, Range<usize>, &str)) {
     let bytes = tag.as_bytes();
     let mut i = tag.find(char::is_whitespace).unwrap_or(tag.len());
-    let mut result = HashMap::new();
     while i < bytes.len() {
+        let attribute = i;
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
@@ -70,7 +78,7 @@ fn attributes(tag: &str) -> HashMap<String, String> {
         if start == i {
             break;
         }
-        let name = tag[start..i].to_ascii_lowercase();
+        let name = &tag[start..i];
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -95,13 +103,34 @@ fn attributes(tag: &str) -> HashMap<String, String> {
         {
             i += 1;
         }
-        result.insert(name, unescape(&tag[start..i]));
-        if quote.is_some() {
+        let value = &tag[start..i];
+        if quote.is_some() && i < bytes.len() {
             i += 1;
         }
+        visit(name, attribute..i, value);
     }
-    result
 }
+
+/// Change only the sizing attributes, preserving alignment, title and custom HTML.
+fn full_width_tag(source: &str) -> Option<String> {
+    let tag = source.trim();
+    if !gpui_markdown::images::is_image_tag(tag) { return None; }
+    let mut sizes = Vec::new();
+    visit_attributes(tag, |name, range, _| {
+        if name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height") {
+            sizes.push(range);
+        }
+    });
+    let (first, rest) = sizes.split_first()?;
+    let offset = source.len() - source.trim_start().len();
+    let mut updated = source.to_owned();
+    for range in rest.iter().rev() {
+        updated.replace_range(offset + range.start..offset + range.end, "");
+    }
+    updated.replace_range(offset + first.start..offset + first.end, " width=\"100%\"");
+    Some(updated)
+}
+
 pub(crate) fn html_picture(source: &str) -> Option<Picture> {
     let source = source.trim();
     if !gpui_markdown::images::is_image_tag(source) {
@@ -147,6 +176,11 @@ fn dimension(value: &str) -> Option<DefiniteLength> {
     }
 }
 impl Picture {
+    fn has_custom_size(&self) -> bool {
+        dimension(&self.height).is_some()
+            || dimension(&self.width).is_some_and(|width| width != DefiniteLength::Fraction(1.))
+    }
+
     /// An image in a line of text (no alignment).
     pub(crate) fn inline(src: &str, alt: &str, width: Option<&str>, height: Option<&str>) -> Self {
         Self {
@@ -397,21 +431,46 @@ pub(crate) fn image_toolbar_frame(theme: &gpui_kit::component::Theme) -> Div {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-/// An image's tools on its toolbar: view full size, copy and save (for a
-/// file beside the note, or a web image), then Edit. `divider`: one goes
-/// first (after alignment buttons). Returns the toolbar, and what full size
-/// shows (for a double-click).
+pub(crate) struct ImageEdit {
+    pub editor_id: EntityId,
+    pub range: Range<usize>,
+    pub expected: String,
+    pub picture: Picture,
+}
+
+/// Group Full Width with alignment on standalone images and with Edit on
+/// inline images. Return the toolbar and the lightbox for double-click.
 pub(crate) fn image_tools(
     mut toolbar: Div,
     src: &str,
     base: Option<&std::path::Path>,
     owner: WeakEntity<Enso>,
     theme: &gpui_kit::component::Theme,
-    divider: bool,
-    edit: Option<DiagramEdit>,
+    has_alignment: bool,
+    edit: Option<ImageEdit>,
 ) -> (Div, Option<crate::media::Lightbox>) {
     let line = || div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(theme.border);
     let editable = edit.is_some();
+    let mut full_width = edit.as_ref().filter(|e| e.picture.has_custom_size()).map(|edit| {
+        let owner = owner.clone();
+        let editor_id = edit.editor_id;
+        let range = edit.range.clone();
+        let expected = edit.expected.clone();
+        div().debug_selector(|| "image-full-width-button".into()).child(
+            ui::icon_button("image-full-width", IconName::MoveHorizontal, "Full Width")
+                .xsmall()
+                .compact()
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    let _ = owner.update(cx, |app, cx| {
+                        app.restore_image_width(editor_id, range.clone(), &expected, w, cx);
+                    });
+                }),
+        )
+    });
+    if has_alignment {
+        toolbar = toolbar.children(full_width.take());
+    }
     // The file behind the picture, for viewing full size, copying and saving
     // it. Web images only exist in GPUI's cache, so they have neither.
     let local = crate::export::html::local_path(src, base).filter(|p| p.is_file());
@@ -423,7 +482,7 @@ pub(crate) fn image_tools(
     };
     if let Some(full) = full.clone() {
         let owner = owner.clone();
-        toolbar = toolbar.when(divider, |t| t.child(line())).child(
+        toolbar = toolbar.when(has_alignment, |t| t.child(line())).child(
             ui::icon_button("image-full", IconName::Maximize, "View Full Size")
                 .xsmall()
                 .compact()
@@ -486,7 +545,8 @@ pub(crate) fn image_tools(
             })
             .when(editable, |t| t.child(line()));
     }
-    toolbar = toolbar.when_some(edit, |toolbar, edit| {
+    toolbar = toolbar.children(full_width).when_some(edit, |toolbar, edit| {
+        let ImageEdit { editor_id, range, expected, picture } = edit;
         toolbar.child(
             div().debug_selector(|| "image-edit-button".into()).child(
                 ui::icon_button("edit-image", IconName::Pencil, "Edit image")
@@ -494,7 +554,9 @@ pub(crate) fn image_tools(
                     .compact()
                     .on_click(move |_, w, cx| {
                         cx.stop_propagation();
-                        edit(w, cx);
+                        let _ = owner.update(cx, |app, cx| {
+                            app.open_picture(editor_id, range.clone(), expected.clone(), picture.clone(), w, cx);
+                        });
                     }),
             ),
         )
@@ -1145,15 +1207,8 @@ fn picture_frame(
         );
     }
     let opener = owner.clone();
-    // Edit: the image's form (alt text, size).
-    let edit: Option<DiagramEdit> = (!locked).then(|| {
-        let owner = owner.clone();
-        let picture = picture.clone();
-        std::rc::Rc::new(move |w: &mut Window, cx: &mut App| {
-            if let Some(range) = range.clone() {
-                let _ = owner.update(cx, |app, cx| app.open_picture(editor_id, range, expected.clone(), picture.clone(), w, cx));
-            }
-        }) as DiagramEdit
+    let edit = range.filter(|_| !locked).map(|range| ImageEdit {
+        editor_id, range, expected, picture: picture.clone(),
     });
     let (toolbar, full) = image_tools(toolbar, &picture.src, base.as_deref(), owner.clone(), &theme, !locked, edit);
     let image = image.child(toolbar)
@@ -1169,6 +1224,24 @@ fn picture_frame(
     frame.wrap(image, owner, cx)
 }
 impl Enso {
+    fn restore_image_width(
+        &mut self,
+        id: EntityId,
+        range: Range<usize>,
+        expected: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.rich_target(id, range, w, cx) else { return };
+        if target.expected != expected {
+            self.message("The image changed. Try its controls again.", true, cx);
+            return;
+        }
+        if let Some(tag) = full_width_tag(expected) {
+            self.commit_media_resize(target, tag, w, cx);
+        }
+    }
+
     fn align_picture(
         &mut self,
         id: EntityId,
@@ -1265,22 +1338,25 @@ impl Enso {
             }
             MediaKind::Diagram => resized_header(&session.target.expected, percent),
         };
-        if session
-            .target
+        self.commit_media_resize(session.target, replacement, w, cx);
+    }
+
+    fn commit_media_resize(&mut self, target: Target, replacement: String, w: &mut Window, cx: &mut Context<Self>) {
+        if target
             .editor
             .read(cx)
             .value()
-            .get(session.target.range.clone())
-            == Some(session.target.expected.as_str())
+            .get(target.range.clone())
+            == Some(target.expected.as_str())
         {
-            let editor = session.target.editor.clone();
-            // Separate each completed drag from typing and earlier drags.
+            let editor = target.editor;
+            // Separate each completed resize from typing and earlier resizes.
             if let Some(live) = self.documents.iter().find(|doc| doc.editor == editor).and_then(|doc| doc.live.as_ref()) {
                 live.update(cx, |live, cx| live.commit_tx(cx));
             }
             editor.update(cx, |e, cx| {
                 e.begin_undo_group(None);
-                e.set_selected_range(session.target.range, cx);
+                e.set_selected_range(target.range, cx);
                 e.replace(replacement, w, cx);
                 e.commit_undo_group();
             });
@@ -1290,6 +1366,7 @@ impl Enso {
             if let Some(doc) = self.documents.iter_mut().find(|d| d.editor.entity_id() == editor.entity_id()) {
                 doc.last_reader_cursor = Some(cursor);
             }
+            cx.notify();
         }
     }
 }
@@ -2250,6 +2327,18 @@ mod tests {
         assert_eq!(table.rows.len(), 2);
     }
     #[test]
+    fn full_width_preserves_image_metadata_and_restores_automatic_height() {
+        let source = r#"  <img src='a.png' data-id="abc" HEIGHT='120' width="300px" alt='width="12"' align="right" />"#;
+        let picture = super::html_picture(source).unwrap();
+        assert!(picture.has_custom_size());
+        let updated = super::full_width_tag(source).unwrap();
+        assert_eq!(updated, r#"  <img src='a.png' data-id="abc" width="100%" alt='width="12"' align="right" />"#);
+        assert!(!super::html_picture(&updated).unwrap().has_custom_size());
+        assert!(!super::html_picture(r#"<img src="a" width="100.0%" />"#).unwrap().has_custom_size());
+        assert!(!super::html_picture(r#"<img src="a" />"#).unwrap().has_custom_size());
+    }
+
+    #[test]
     fn image_attributes_and_dimensions_round_trip() {
         let image=super::html_picture("<img src='a&amp;b.png' alt='a &quot;quote&quot;' width='50%' height='200' title='test' />").unwrap();
         assert_eq!(image.src, "a&b.png");
@@ -2714,6 +2803,25 @@ mod ui_tests {
                 assert!(resized.size.height < frame.size.height, "{frame:?} -> {resized:?}");
                 assert!(cx.update(|cx| view.read(cx).media_resize.is_none()));
             }
+            if name == "image-frame" {
+                let mut visual = VisualTestContext::from_window(handle, cx);
+                let button = visual.debug_bounds("image-full-width-button").unwrap().center();
+                history.push(text(cx));
+                visual.simulate_mouse_move(button, None, Modifiers::default());
+                visual.simulate_click(button, Modifiers::default());
+                draw(cx);
+                assert_eq!(text(cx), image.replace("33%", "100%"));
+                let full = visual.debug_bounds("image-frame").unwrap().size.width;
+                assert_eq!(full, visual.debug_bounds("image-available").unwrap().size.width);
+                assert!(visual.debug_bounds("image-full-width-button").is_none());
+                cx.update_window(handle, |_, w, cx| {
+                    view.update(cx, |app, cx| app.set_mode(Mode::Split, w, cx));
+                }).unwrap();
+                draw(cx);
+                let split = visual.debug_bounds("image-frame").unwrap().size.width;
+                assert!(split < full);
+                assert_eq!(split, visual.debug_bounds("image-available").unwrap().size.width);
+            }
             for expected in history.into_iter().rev() {
                 cx.update_window(handle, |_, w, cx| editor.update(cx, |e, cx| e.undo_edit(w, cx))).unwrap();
                 assert_eq!(text(cx), expected);
@@ -2723,6 +2831,7 @@ mod ui_tests {
             let mut visual = VisualTestContext::from_window(handle, cx);
             assert!(visual.debug_bounds(left).is_none());
             assert!(visual.debug_bounds(right).is_none());
+            assert!(visual.debug_bounds("image-full-width-button").is_none());
             cx.update_window(handle, |_, w, _| w.remove_window()).unwrap();
         }
     }
@@ -2749,6 +2858,9 @@ mod ui_tests {
         let bounds = visual
             .debug_bounds("image-frame")
             .expect("image frame rendered");
+        let right = visual.debug_bounds("image-align-right").unwrap();
+        let width = visual.debug_bounds("image-full-width-button").unwrap();
+        assert_eq!(width.left() - right.right(), px(2.));
         assert!(bounds.size.width > px(20.), "nonzero image width");
         assert!(
             (f32::from(bounds.size.width) - f32::from(bounds.size.height)).abs() < 2.,

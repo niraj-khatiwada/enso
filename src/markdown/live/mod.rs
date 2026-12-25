@@ -1770,6 +1770,38 @@ impl LiveView {
         self.page.blocks.iter().find(|(r, s)| r.start == start && matches!(s, Shape::Other)).map(|(r, _)| r.clone())
     }
 
+    /// Images and diagrams have no text leaves. A backward edit must stop
+    /// at the adjacent block before looking for an earlier line of text.
+    fn object_before(&self, at: usize) -> Option<usize> {
+        let (range, Shape::Other) = self.page.blocks.iter().rev().find(|(r, _)| r.end <= at)? else {
+            return None;
+        };
+        self.source[range.end..at].trim().is_empty().then_some(range.start)
+    }
+
+    fn pick_for_backspace(&mut self, start: usize, cx: &mut Context<Self>) {
+        self.picked = Some(start);
+        self.picked_at = None;
+        self.caret = None;
+        self.anchor = None;
+        cx.notify();
+    }
+
+    /// Keep the edit's insertion point, including the virtual typing row
+    /// at the end of an image. Prefer a real following row when present.
+    fn stay_after_object(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(at) = self.caret else { return false };
+        let Some(start) = self.object_before(at) else { return false };
+        if self.source[at..].starts_with('\n') {
+            self.caret = Some(at + 1);
+        }
+        if self.spot().is_none() {
+            self.pick_for_backspace(start, cx);
+        }
+        self.tx_spot = self.spot();
+        true
+    }
+
     /// Remove the picked block with the blank line after it (or, last on the
     /// page, before it), and put the caret by where it was.
     fn remove_picked(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1801,6 +1833,7 @@ impl LiveView {
         self.last_edit = None;
         self.edit(gone.clone(), "", window, cx);
         self.last_edit = None;
+        if !forward && self.stay_after_object(cx) { return; }
         let next = self.page.leaves.iter().position(|l| l.span.start >= gone.start);
         let previous = previous.filter(|p| *p < self.page.leaves.len());
         let to = if forward { next.or(previous) } else { previous.or(next) };
@@ -2155,7 +2188,8 @@ impl LiveView {
             Some(flow) if formatted => flow.source_outside_marks(flow.shown_for(caret)),
             _ => caret,
         };
-        self.edit(at..at, &text, window, cx);
+        let completed = self.complete_block_input(at, &text, false);
+        self.edit(at..at, completed.as_deref().unwrap_or(&text), window, cx);
     }
 
     /// Close the undo group the page has open in the editor, if any:
@@ -2288,6 +2322,8 @@ impl LiveView {
         };
         let range = match spot {
             Spot::Gap(at) => {
+                // A virtual typing row has no source line of its own.
+                if !on_blank_line(&self.source, at) { return None; }
                 let blank = line(at);
                 if quote_line(&self.source, at).is_some() || !blank.is_empty() {
                     with_break(blank)
@@ -2326,17 +2362,38 @@ impl LiveView {
             flow.source_for(flow.text.len())
         });
         self.edit(range.clone(), "", window, cx);
+        if !forward && self.stay_after_object(cx) { return; }
         let after = self.page.leaves.iter().find(|l| l.span.start >= range.start).map(|l| l.flow.source_for(0));
         let to = if forward { after.or(before) } else { before.or(after) };
         self.caret = Some(to.unwrap_or(range.start).min(self.source.len()));
         cx.notify();
     }
 
-    /// Backspace at a line's start. An empty block goes. Otherwise a heading
-    /// becomes a paragraph; a quote's paragraph leaves the quote; a list item
-    /// joins the one above (the first loses its marker); a paragraph joins
-    /// the line above.
+    /// Backspace at a line's start clears an empty task's marker or removes
+    /// another empty block. For populated blocks it removes formatting or
+    /// joins the line above.
     fn backspace_at_start(&mut self, spot: Spot, window: &mut Window, cx: &mut Context<Self>) {
+        if let Spot::Gap(at) = spot
+            && !on_blank_line(&self.source, at)
+            && let Some(start) = self.object_before(at)
+        {
+            self.pick_for_backspace(start, cx);
+            return;
+        }
+        // Keep the physical line, including both surrounding line breaks.
+        // A second Backspace can then remove the blank row as usual.
+        if let Spot::Leaf(i) = spot
+            && let Kind::Item(item) = &self.page.leaves[i].kind
+            && let Some((checkbox, _)) = &item.checkbox
+            && let Some(rest) = self.source[checkbox.end..].split(['\r', '\n']).next()
+            && rest.trim().is_empty()
+        {
+            // Drop indentation, but preserve an enclosing quote's prefix.
+            let leading = &self.source[item.line_start..item.prefix.start];
+            let start = if leading.trim().is_empty() { item.line_start } else { item.prefix.start };
+            self.edit(start..checkbox.end + rest.len(), "", window, cx);
+            return;
+        }
         if self.spot_is_empty(spot) {
             self.remove_empty_block(spot, false, window, cx);
             return;
@@ -2380,17 +2437,10 @@ impl LiveView {
         }
         // Right after an image (or another block without text): pick it, so
         // the next Backspace removes it.
-        let block = self.page.blocks.iter().position(|(r, _)| r.start <= start && start <= r.end);
-        if let Some(b) = block.and_then(|b| b.checked_sub(1))
-            && let (range, Shape::Other) = &self.page.blocks[b]
-            && self.source[range.end..start].trim().is_empty()
-            && matches!(leaf.kind, Kind::Text { .. })
+        if matches!(leaf.kind, Kind::Text { .. })
+            && let Some(object) = self.object_before(start)
         {
-            self.picked = Some(range.start);
-            self.picked_at = None;
-            self.caret = None;
-            self.anchor = None;
-            cx.notify();
+            self.pick_for_backspace(object, cx);
             return;
         }
         // The line before this one (never this one itself).
@@ -2537,19 +2587,19 @@ impl LiveView {
                 self.edit(caret..caret, &format!("\n{lead}"), window, cx);
                 return;
             }
+            // On an empty quote line: out of the quote.
+            _ if flow.text.is_empty() && let Some(line) = quote_line(&self.source, caret) => {
+                let from = line.start.saturating_sub(1);
+                let gap = if line.start == 0 { "" } else { "\n\n" };
+                self.edit(from..line.end, gap, window, cx);
+                return;
+            }
             // In a quote (or more of a list item), a new paragraph in it.
             Spot::Leaf(i) if matches!(self.page.leaves[i].kind, Kind::Quote { .. }) => {
                 let Kind::Quote { lead } = &self.page.leaves[i].kind else { return };
                 let between = format!("\n{}\n{lead}", lead.trim_end());
                 let (at, text) = flow.split_with(flow.shown_for(caret), &between);
                 self.edit(at..at, &text, window, cx);
-                return;
-            }
-            // On an empty quote line: out of the quote.
-            Spot::Gap(at) if quote_line(&self.source, at).is_some() => {
-                let line = quote_line(&self.source, at).unwrap_or(at..at);
-                let from = line.start.saturating_sub(1);
-                self.edit(from..line.end, "\n\n", window, cx);
                 return;
             }
             _ => {}
@@ -4818,7 +4868,14 @@ impl Render for LiveView {
                 let leaf = self.page.leaves.iter().position(|l| l.flow.images.iter().any(|i| i.source == image.source))?;
                 Some((leaf, image))
             })
-            .or_else(|| self.hovered_image.clone())
+            .or_else(|| {
+                // A resize can change both the width and the tag's source range
+                // while the pointer remains over this image.
+                let (leaf, hovered) = self.hovered_image.as_ref()?;
+                let current = self.page.leaves.get(*leaf)?.flow.images.iter()
+                    .find(|image| image.source.start == hovered.source.start)?;
+                Some((*leaf, current.clone()))
+            })
             .filter(|_| self.editor.read(cx).is_editable())
             .and_then(|(leaf, image)| Some((image.clone(), self.image_rect(leaf, &image)?)))
             .map(|(image, rect)| {
@@ -4839,15 +4896,12 @@ impl Render for LiveView {
                 // The same toolbar as an image on its own line, less its
                 // alignment (it's in a line of text).
                 let theme = cx.theme().clone();
-                let edit: rich::DiagramEdit = {
-                    let (owner, editor) = (self.owner.clone(), self.editor_id);
-                    let expected = self.source.get(image.source.clone()).unwrap_or_default().to_string();
-                    let picture = rich::Picture::inline(&image.url, &image.alt, image.width.as_deref(), image.height.as_deref());
-                    let range = image.source.clone();
-                    std::rc::Rc::new(move |w: &mut Window, cx: &mut App| {
-                        let _ = owner.update(cx, |app, cx| app.open_picture(editor, range.clone(), expected.clone(), picture.clone(), w, cx));
-                    })
-                };
+                let edit = self.source.get(image.source.clone()).map(|source| rich::ImageEdit {
+                    editor_id: self.editor_id,
+                    range: image.source.clone(),
+                    expected: source.to_owned(),
+                    picture: rich::Picture::inline(&image.url, &image.alt, image.width.as_deref(), image.height.as_deref()),
+                });
                 let (toolbar, _) = rich::image_tools(
                     rich::image_toolbar_frame(&theme),
                     &image.url,
@@ -4855,7 +4909,7 @@ impl Render for LiveView {
                     self.owner.clone(),
                     &theme,
                     false,
-                    Some(edit),
+                    edit,
                 );
                 div()
                     .absolute()
@@ -5160,6 +5214,24 @@ impl EntityInputHandler for LiveView {
 }
 
 impl LiveView {
+    fn complete_block_input(&self, at: usize, text: &str, shortcuts: bool) -> Option<String> {
+        if self.caret != Some(at) || (at < self.source.len() && !self.source[at..].starts_with(['\n', '\r'])) {
+            return None;
+        }
+        let kind = self.page.leaf_at(at).map(|i| &self.page.leaves[i].kind);
+        let before = match kind {
+            Some(Kind::Code { .. } | Kind::Cell { .. }) => return None,
+            Some(Kind::Item(item)) if item.prefix.end == at => &self.source[item.prefix.clone()],
+            _ => self.source[..at].rsplit('\n').next()?,
+        };
+        // Paste and IME composition can fill an existing marker, but the
+        // supplied text itself must stay intact.
+        if !shortcuts && (before.is_empty() || text.starts_with('#')) {
+            return None;
+        }
+        gpui_markdown::edit::block_input(before, text)
+    }
+
     fn insert_text(&mut self, range: Option<Range<usize>>, text: &str, shortcuts: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editor.read(cx).is_editable() { return; }
         if range.is_none() {
@@ -5234,7 +5306,8 @@ impl LiveView {
             self.delete_selection(window, cx);
         } else {
             self.anchor = None;
-            self.edit(target, text, window, cx);
+            let completed = if target.is_empty() { self.complete_block_input(target.start, text, shortcuts) } else { None };
+            self.edit(target, completed.as_deref().unwrap_or(text), window, cx);
         }
     }
 

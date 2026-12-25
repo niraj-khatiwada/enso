@@ -66,7 +66,7 @@ impl SplitSection {
         let definitions: String = nodes.iter().filter(|node| matches!(node, markdown::mdast::Node::Definition(_)))
             .filter_map(|node| node.position()).map(|p| format!("\n\n{}", &text[p.start.offset..p.end.offset])).collect();
         let mut ranges: Vec<_> = nodes.iter().filter(|node| !matches!(node, markdown::mdast::Node::Definition(_)))
-            .flat_map(|node| gpui_markdown::images::block_ranges(node, &text)).collect();
+            .flat_map(|node| gpui_markdown::block_ranges(node, &text)).collect();
         if tree.is_none() { ranges.push(0..text.len()); }
         let blocks = ranges.into_iter().map(|range| {
             let source = format!("{}{}", &text[range.clone()], definitions);

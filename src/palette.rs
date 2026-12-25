@@ -1007,37 +1007,45 @@ impl Enso {
             return None;
         }
         let palette = self.palette.as_ref().or(self.closing_palette.as_ref())?;
-        let mut list_height = (window.viewport_size().height - px(160.)).clamp(px(100.), px(360.));
+        let viewport = window.viewport_size();
         let anchor = palette.anchor;
-        let width = if anchor.is_some() { 280. } else { 520. };
-        let left = anchor
-            .map(|a| {
-                a.x.min((window.viewport_size().width - px(width + 12.)).max(px(12.)))
-                    .max(px(12.))
-            })
-            .unwrap_or((window.viewport_size().width - px(width)) / 2.);
-        let top = if let Some(anchor) = anchor {
+        let width = px(if anchor.is_some() { 280. } else { 520. })
+            .min((viewport.width - px(24.)).max(px(0.)));
+        let inline = anchor.map(|anchor| {
+            let left = anchor.x.clamp(px(12.), (viewport.width - width - px(12.)).max(px(12.)));
             let bounds = palette
                 .selection_bounds
                 .unwrap_or(Bounds::new(anchor, size(px(0.), px(0.))));
-            let below = (window.viewport_size().height - bounds.bottom() - px(20.)).max(px(0.));
+            let below = (viewport.height - bounds.bottom() - px(20.)).max(px(0.));
             let above = (bounds.top() - px(20.)).max(px(0.));
             // Prefer below the selected lines. If space is tight, flip above
             // and shorten the scrolling list rather than covering the text.
             let use_below = below >= px(240.) || below >= above;
             let available = if use_below { below } else { above };
-            list_height = list_height.min((available - px(70.)).max(px(40.)));
-            if use_below {
+            let list_height = (viewport.height - px(160.)).clamp(px(100.), px(360.))
+                .min((available - px(70.)).max(px(40.)));
+            let top = if use_below {
                 bounds.bottom() + px(8.)
             } else {
                 (bounds.top() - list_height - px(70.) - px(8.)).max(px(12.))
-            }
-        } else {
-            px(64.)
-        };
+            };
+            (point(left, top), list_height)
+        });
+        let command = Command::new(&palette.state)
+            .scroll_bounce(false)
+            .rounded(ui::MODAL_RADIUS - px(1.))
+            .bordered(false)
+            .bg(gpui_kit::transparent_black())
+            .map(|command| match inline {
+                Some((_, list_height)) => command.max_h(list_height),
+                // Keep the query field stationary as results arrive or disappear.
+                None => command
+                    .h((viewport.height - px(128.)).clamp(px(140.), px(400.)))
+                    .max_h(relative(1.)),
+            });
         let theme = cx.theme().clone();
         let content = if let Some(search) = &palette.search {
-            self.content_search_view(&palette.state, search, list_height, cx)
+            self.content_search_view(command, search, cx)
         } else if let Some(input) = &palette.table_input {
             v_flex()
                 .p_4()
@@ -1067,17 +1075,11 @@ impl Enso {
                 )
                 .into_any_element()
         } else {
-            let mut command = Command::new(&palette.state)
-                .placeholder(if anchor.is_some() {
-                    "Insert…"
-                } else {
-                    "Search commands and files…"
-                })
-                .max_h(list_height)
-                .scroll_bounce(false)
-                .rounded(ui::MODAL_RADIUS - px(1.))
-                .bordered(false)
-                .bg(gpui_kit::transparent_black());
+            let mut command = command.placeholder(if anchor.is_some() {
+                "Insert…"
+            } else {
+                "Search commands and files…"
+            });
             for (name, entries) in ["Recent", "Insert", "Format", "App", "Workspaces", "Files"]
                 .into_iter()
                 .zip(&palette.groups)
@@ -1212,6 +1214,10 @@ impl Enso {
                 }))
                 .absolute()
                 .inset_0()
+                .when(inline.is_none(), |overlay| {
+                    // Place the panel's center slightly above the window midpoint.
+                    overlay.flex().items_center().justify_center().pb(viewport.height * 0.06)
+                })
                 .bg(black().opacity(if anchor.is_some() {
                     0.
                 } else {
@@ -1241,16 +1247,12 @@ impl Enso {
                 }))
                 .child(
                     div()
-                        .absolute()
-                        .top(
-                            top - px(if anchor.is_some() {
-                                0.
-                            } else {
-                                6. * (1. - opacity)
-                            }),
-                        )
-                        .left(left)
-                        .w(px(width))
+                        .debug_selector(|| "palette-panel".into())
+                        .map(|panel| match inline {
+                            Some((origin, _)) => panel.absolute().top(origin.y).left(origin.x),
+                            None => panel.relative().top(px(-6. * (1. - opacity))),
+                        })
+                        .w(width)
                         .opacity(opacity)
                         .modal_surface(&theme)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1423,20 +1425,14 @@ impl Enso {
     /// the matched words in bold.
     fn content_search_view(
         &self,
-        state: &Entity<CommandState>,
+        command: Command,
         search: &ContentSearch,
-        list_height: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let mut command = Command::new(state)
+        let mut command = command
             .placeholder("Search in all notes…")
-            .filterable(false)
-            .max_h(list_height)
-            .scroll_bounce(false)
-            .rounded(ui::MODAL_RADIUS - px(1.))
-            .bordered(false)
-            .bg(gpui_kit::transparent_black());
+            .filterable(false);
         // Groups in the order their files' first hits appear.
         let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
         for (i, hit) in search.hits.iter().enumerate() {
@@ -1541,7 +1537,7 @@ fn workspace_files(root: &std::path::Path) -> Vec<PathBuf> {
     let mut folders = vec![root.to_path_buf()];
     let mut files = Vec::new();
     while let Some(folder) = folders.pop() {
-        if let Ok(entries) = files::list_folder(&folder) {
+        if let Ok(entries) = files::list_folder(&folder, Default::default()) {
             for entry in entries {
                 if entry.directory {
                     folders.push(entry.path);
@@ -1697,7 +1693,10 @@ mod tests {
 #[cfg(all(test, feature = "ui-tests"))]
 mod ui_tests {
     use crate::{Enso, Mode, bind_markdown_keys, bind_view_keys};
-    use gpui_kit::{AnyWindowHandle, AppContext, Focusable, TestAppContext, WindowOptions};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext, Bounds, Focusable, Pixels, TestAppContext, VisualTestContext,
+        WindowBounds, WindowOptions, px, size,
+    };
     use std::path::PathBuf;
 
     fn draw(cx: &mut TestAppContext, handle: AnyWindowHandle) {
@@ -1707,6 +1706,15 @@ mod ui_tests {
         })
         .unwrap();
         cx.run_until_parked();
+    }
+
+    fn centered_panel(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Bounds<Pixels> {
+        let viewport = cx.update_window(handle, |_, w, _| w.viewport_size()).unwrap();
+        let panel = VisualTestContext::from_window(handle, cx).debug_bounds("palette-panel").unwrap();
+        assert!((panel.center().x - viewport.width / 2.).abs() <= px(1.));
+        assert!((panel.center().y - viewport.height * 0.47).abs() <= px(1.));
+        assert!(panel.top() >= px(38.) && panel.bottom() < viewport.height);
+        panel
     }
 
     #[gpui_kit::test]
@@ -1742,13 +1750,11 @@ mod ui_tests {
         cx.simulate_input(handle, "fixture");
         draw(cx, handle);
         let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
-        let center = cx
-            .update_window(handle, |_, w, _| w.viewport_size().width / 2.)
-            .unwrap();
+        let center = visual.debug_bounds("palette-panel").unwrap().center();
         let live = cx.update(|cx| view.read(cx).documents[0].live.clone().unwrap());
         let before = cx.update(|cx| live.read(cx).scroll_for_test());
         visual.simulate_mouse_move(
-            gpui_kit::point(center, gpui_kit::px(200.)),
+            center,
             None,
             gpui_kit::Modifiers::default(),
         );
@@ -1765,7 +1771,7 @@ mod ui_tests {
                 .row
         });
         visual.simulate_event(gpui_kit::ScrollEvent {
-            position: gpui_kit::point(center, gpui_kit::px(200.)),
+            position: center,
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
                 gpui_kit::px(-500.),
@@ -1776,7 +1782,7 @@ mod ui_tests {
         // GPUI Fast suppresses hover for trackpad drift up to 16 px.
         // Move deliberately across the same row after scrolling.
         visual.simulate_mouse_move(
-            gpui_kit::point(center + gpui_kit::px(32.), gpui_kit::px(200.)),
+            gpui_kit::point(center.x + px(32.), center.y),
             None,
             gpui_kit::Modifiers::default(),
         );
@@ -1828,8 +1834,12 @@ mod ui_tests {
         let palette = if cfg!(target_os = "macos") { "cmd-shift-p" } else { "ctrl-shift-p" };
         cx.simulate_keystrokes(handle, palette);
         draw(cx, handle);
+        cx.executor().advance_clock(std::time::Duration::from_millis(250));
+        draw(cx, handle);
+        let initial = centered_panel(cx, handle);
         cx.simulate_input(handle, "zebra quilt");
         draw(cx, handle);
+        assert_eq!(centered_panel(cx, handle), initial);
         cx.update(|cx| {
             let palette = view.read(cx).palette.as_ref().unwrap();
             assert!(palette.search.is_none());
@@ -1839,6 +1849,7 @@ mod ui_tests {
         cx.simulate_keystrokes(handle, "enter");
         cx.executor().advance_clock(std::time::Duration::from_millis(500));
         draw(cx, handle);
+        assert_eq!(centered_panel(cx, handle), initial);
         cx.update(|cx| {
             let palette = view.read(cx).palette.as_ref().unwrap();
             assert_eq!(palette.state.read(cx).query(cx).as_ref(), "zebra quilt");
@@ -1865,7 +1876,14 @@ mod ui_tests {
         std::fs::write(&path, text).unwrap();
         std::fs::write(root.join("other.md"), "nothing here\n").unwrap();
         std::fs::write(root.join("photo.png"), "blue umbrella").unwrap();
-        let (handle, view) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: Default::default(),
+                size: size(px(800.), px(500.)),
+            })),
+            ..Default::default()
+        };
+        let (handle, view) = crate::test_window(options, cx, |window, cx| {
             cx.new(|cx| {
                 let mut app = Enso::new(window, cx);
                 app.root = Some(root.clone());
@@ -1879,6 +1897,7 @@ mod ui_tests {
         cx.simulate_input(handle, "umbrella blue");
         cx.executor().advance_clock(std::time::Duration::from_millis(500));
         draw(cx, handle);
+        centered_panel(cx, handle);
         cx.update(|cx| {
             let search = view.read(cx).palette.as_ref().unwrap().search.as_ref().unwrap();
             // Only notes are searched, not other files.
