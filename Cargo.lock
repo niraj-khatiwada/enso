@@ -1759,6 +1759,7 @@ dependencies = [
  "fontdb 0.23.0",
  "futures",
  "gpui-kit",
+ "gpui-markdown",
  "image",
  "krilla",
  "latex-rust",
@@ -2915,6 +2916,15 @@ dependencies = [
  "rust-embed",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "gpui-markdown"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "markdown",
+ "unicode-segmentation",
 ]
 
 [[package]]

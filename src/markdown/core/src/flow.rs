@@ -111,9 +111,7 @@ pub struct Flow {
 #[cfg(test)]
 pub fn flow(source: &str, range: Range<usize>) -> Option<Flow> {
     let block = &source[range.clone()];
-    let mut options = markdown::ParseOptions::gfm();
-    options.constructs.math_flow = true;
-    options.constructs.math_text = true;
+    let options = crate::parse_options();
     let tree = markdown::to_mdast(block, &options).ok()?;
     let [node] = tree.children()?.as_slice() else { return None };
     let (heading, children) = match node {
@@ -137,7 +135,7 @@ pub fn from_inline(source: &str, heading: Option<u8>, children: &[Node], empty_a
     for n in 1..flow.chars.len() {
         let (before, after) = flow.chars.split_at_mut(n);
         let (a, b) = (before.last_mut()?, &after[0]);
-        if &source[a.source.clone()] == "\n"
+        if matches!(&source[a.source.clone()], "\n" | "\r\n" | "\r")
             && a.source.end < b.source.start
             && source[a.source.end..b.source.start].chars().all(|c| matches!(c, ' ' | '\t' | '>'))
         {
@@ -921,14 +919,22 @@ fn push_text(block: &str, base: usize, at: Range<usize>, value: &str, mark: &Tex
     let mut run_link: Option<usize> = None;
     let mut wiki_spans: Vec<(usize, Range<usize>, Range<usize>)> = Vec::new();
     let mut after_break = false;
-    for (vi, c) in value.char_indices() {
+    let mut chars = value.char_indices().peekable();
+    while let Some((vi, c)) = chars.next() {
         let (mut i, mut s) = source.next()?;
         // A line's container prefix (indent, `> `) after a break: not drawn.
         while after_break && s != c && matches!(s, ' ' | '\t' | '>') {
             (i, s) = source.next()?;
         }
-        after_break = c == '\n';
+        // One drawn break maps to the complete line ending, including CRLF.
         let source_start = i;
+        let c = if c == '\r' {
+            if chars.next_if(|(_, next)| *next == '\n').is_some() {
+                (i, s) = source.next()?;
+            }
+            '\n'
+        } else { c };
+        after_break = c == '\n';
         if s == '\\' && c != '\\' {
             (i, s) = source.next()?;
         }
@@ -973,8 +979,7 @@ fn push_text(block: &str, base: usize, at: Range<usize>, value: &str, mark: &Tex
             run_link = wiki;
         }
         let shown = flow.text.len();
-        // A soft line break reads as a space.
-        flow.text.push(if c == '\n' { ' ' } else { c });
+        flow.text.push(c);
         flow.chars.push(Char { shown: shown..flow.text.len(), source: char_source.clone() });
         if let Some(span) = wiki.and_then(|w| wiki_spans.iter_mut().find(|(x, ..)| *x == w)) {
             span.1.end = flow.text.len();
@@ -1185,7 +1190,7 @@ impl Flow {
     }
 
     /// Join matching outer marks when a deletion leaves text on both sides.
-    pub(super) fn join_marks(&self, right: &Self, from: usize, to: usize) -> Vec<Range<usize>> {
+    pub fn join_marks(&self, right: &Self, from: usize, to: usize) -> Vec<Range<usize>> {
         let mut left: Vec<_> = self.wrappers.iter().filter(|w| w.shown.start < from && w.shown.end == self.text.len()).collect();
         let mut right: Vec<_> = right.wrappers.iter().filter(|w| w.shown.start == 0 && w.shown.end > to).collect();
         left.sort_by_key(|w| w.source.start);
@@ -1247,7 +1252,7 @@ impl Flow {
 
     /// Overlapping Markdown delimiters must only be removed once. Return
     /// rightmost ranges first so the remaining offsets stay valid.
-    pub(super) fn merge_deletions(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    pub fn merge_deletions(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
         ranges.retain(|r| !r.is_empty());
         ranges.sort_by_key(|r| r.start);
         let mut merged: Vec<Range<usize>> = Vec::new();
@@ -1480,6 +1485,11 @@ impl Flow {
     /// paragraphs: where it goes, and the text (closing and reopening any
     /// marks around it).
     pub fn split_at(&self, at: usize) -> (usize, String) {
+        self.split_with(at, "\n\n")
+    }
+
+    /// Insert a line ending and any container prefix outside inline marks.
+    pub fn split_with(&self, at: usize, separator: &str) -> (usize, String) {
         let mut close = String::new();
         let mut open = String::new();
         let mut place = self.source_for(at);
@@ -1500,7 +1510,7 @@ impl Flow {
         if let Some(w) = self.wrappers.iter().filter(|w| w.shown.end == at && w.shown.start < at).max_by_key(|w| w.source.len()) {
             place = w.source.end;
         }
-        (place, format!("{close}\n\n{open}"))
+        (place, format!("{close}{separator}{open}"))
     }
 }
 
@@ -1514,6 +1524,19 @@ mod tests {
 
     fn of(source: &str) -> Flow {
         flow(source, 0..source.trim_end().len()).unwrap()
+    }
+
+    #[test]
+    fn soft_breaks_map_to_the_complete_source_newline() {
+        for newline in ["\n", "\r\n"] {
+            let source = format!("Name: **é**{newline}X: https://example.com");
+            let flow = of(&source);
+            assert_eq!(flow.text, "Name: é\nX: https://example.com");
+            let at = flow.text.find('\n').unwrap();
+            let start = source.find(newline).unwrap();
+            assert_eq!(flow.delete_shown(at..at + 1), vec![start..start + newline.len()]);
+            assert_eq!(flow.source_for(at + 1), source.find("X:").unwrap());
+        }
     }
 
     #[test]

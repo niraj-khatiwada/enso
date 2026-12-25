@@ -3694,8 +3694,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.redo(&Redo, window, cx);
     }
 
-    pub fn begin_undo_group(&mut self) {
+    pub fn begin_undo_group(&mut self, selection: Option<(Range<usize>, bool)>) {
         self.undo_manager.begin_transaction();
+        // The live page's caret can differ from the Markdown range it
+        // replaces. Seed the transaction before the first replacement.
+        if let Some((range, reversed)) = selection {
+            let mut cursor = CursorSelection::new(self.active_selection().id, range.start, range.end);
+            cursor.reversed = reversed;
+            self.undo_manager.record_selections(vec![cursor], vec![cursor]);
+        }
     }
 
     pub fn commit_undo_group(&mut self) {

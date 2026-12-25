@@ -14,21 +14,22 @@
 
 mod actions;
 mod element;
-mod flow;
-mod page;
+
+use gpui_markdown::{flow, page};
+use gpui_markdown::render::{CaretMetrics, flow_node, flow_node_selected};
+use gpui_markdown::rows::{blank_lines, ends_flow, trailing_lines};
 
 use crate::{Enso, rich, typography};
 use crate::ui::SurfaceExt;
 use element::{LiveElement, leaf_key};
 use flow::{Flow, InlineImage, LinkAt, MarkAt, Wrap};
 use gpui_kit::base::text::editor_host::{
-    BlockNode, CodeBlock, FlowPosition, InlineNode, LeafGeometry, Paragraph, RenderContext,
+    BlockNode, CodeBlock, FlowPosition, LeafGeometry, RenderContext,
 };
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::*;
 use gpui_kit::assets::IconName;
@@ -120,6 +121,8 @@ pub fn init(cx: &mut App) {
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([
+            KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
+            KeyBinding::new("ctrl-shift-z", Redo, Some(CONTEXT)),
             KeyBinding::new("shift-home", SelectLineStart, Some(CONTEXT)),
             KeyBinding::new("shift-end", SelectLineEnd, Some(CONTEXT)),
             KeyBinding::new("cmd-backspace", DeleteLineBack, Some(CONTEXT)),
@@ -269,7 +272,7 @@ impl Grid {
 /// apart from every line of text's.
 const BLANK_LEAF: u64 = 1 << 40;
 
-/// Edits closer together than this undo as one.
+/// Consecutive edits of the same kind can share an undo step for this long.
 const UNDO_GROUP_MS: u128 = 800;
 /// How far each level of a list is indented on the page.
 const LIST_INDENT: f32 = 24.;
@@ -280,6 +283,14 @@ const LIST_INDENT: f32 = 24.;
 enum Spot {
     Leaf(usize),
     Gap(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    General,
+    Backspace,
+    Delete,
+    Command,
 }
 
 pub struct LiveView {
@@ -339,7 +350,8 @@ pub struct LiveView {
     /// whether a group of this page's edits is bracketed there as one
     /// step, and the spot the group ended at (a burst stays one step
     /// only while it stays in that spot, soon after).
-    tx_open: bool,
+    edit_kind: EditKind,
+    tx_kind: Option<EditKind>,
     tx_spot: Option<Spot>,
     /// Find's matches on the page (in the note), and which is the current.
     found: Vec<Range<usize>>,
@@ -353,6 +365,7 @@ pub struct LiveView {
     closing: Option<Task<()>>,
     /// Where each line of text was laid out last frame, by its key.
     geometry: Rc<RefCell<HashMap<u64, LeafGeometry>>>,
+    caret_metrics: CaretMetrics,
     last_edit: Option<Instant>,
     /// Whether the page had the keyboard last frame: leaving it (for the
     /// sidebar, Split's editor, anywhere) ends editing.
@@ -406,7 +419,8 @@ impl LiveView {
             picked: None,
             picked_at: None,
             found: Vec::new(),
-            tx_open: false,
+            edit_kind: EditKind::General,
+            tx_kind: None,
             tx_spot: None,
             heights: Rc::default(),
             height_measured: Rc::default(),
@@ -420,6 +434,7 @@ impl LiveView {
             found_current: None,
             closing: None,
             geometry: Rc::default(),
+            caret_metrics: CaretMetrics::default(),
             last_edit: None,
             was_focused: false,
             marked: None,
@@ -492,19 +507,22 @@ impl LiveView {
                 self.geometry.borrow_mut().clear();
             }
             if self.caret.is_some() {
-                let sel = self.editor.read(cx).selected_range();
-                let end = floor_boundary(&self.source, sel.end.min(self.source.len()));
-                self.caret = Some(end);
-                self.anchor = (sel.start < sel.end)
-                    .then(|| floor_boundary(&self.source, sel.start.min(self.source.len())));
+                let editor = self.editor.read(cx);
+                let sel = editor.selected_range();
+                let at = floor_boundary(&self.source, editor.cursor().min(self.source.len()));
+                self.caret = Some(at);
+                self.anchor = (!sel.is_empty()).then(|| {
+                    let anchor = if at == sel.start { sel.end } else { sel.start };
+                    floor_boundary(&self.source, anchor.min(self.source.len()))
+                });
                 // The editor's caret can sit where no line of text is
                 // (inside a marker, a tag): ours goes to the nearest
                 // place text can be typed.
                 if self.spot().is_none()
-                    && let Some((range, _)) = self.page.blocks.iter().find(|(r, _)| r.start <= end && end <= r.end)
+                    && let Some((range, _)) = self.page.blocks.iter().find(|(r, _)| r.start <= at && at <= r.end)
                 {
                     let range = range.clone();
-                    self.caret = Some(self.nearest_caret(end, range));
+                    self.caret = Some(self.nearest_caret(at, range));
                     self.anchor = None;
                 }
             }
@@ -588,7 +606,7 @@ impl LiveView {
 
     #[cfg(all(test, feature = "ui-tests"))]
     pub(crate) fn caret_bounds_for_test(&self) -> Option<Bounds<Pixels>> {
-        Some(caret_bounds(&self.active_geometry()?, self.caret_in_active()?))
+        Some(self.caret_metrics.bounds(&self.active_geometry()?, self.caret_in_active()?))
     }
 
     /// Where the text of the line holding `at` was drawn.
@@ -1001,7 +1019,7 @@ impl LiveView {
     }
 
     /// The text colour card under the caret: the text colours and a picker.
-    pub(super) fn open_text_color_card(&mut self, current: Option<Hsla>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_text_color_card(&mut self, current: Option<Hsla>, window: &mut Window, cx: &mut Context<Self>) {
         let at = self
             .active_key()
             .zip(self.caret_in_active())
@@ -1305,12 +1323,17 @@ impl LiveView {
         let line = self.line_width();
         if let Some(drag) = self.image_drag.as_mut() {
             let moved = event.position.x - drag.from;
+            if drag.width == drag.start && moved.abs() < px(2.) { return; }
             drag.width = (drag.start + if drag.left { -moved } else { moved }).max(px(24.)).min(line);
             let (source, width) = (drag.image.source.clone(), drag.width);
             for leaf in &mut self.page.leaves {
                 for image in &mut leaf.flow.images {
                     if image.source == source {
-                        image.width = Some(format!("{}", f32::from(width).round()));
+                        image.width = if width == drag.start {
+                            drag.image.width.clone()
+                        } else {
+                            Some(format!("{}", f32::from(width).round()))
+                        };
                     }
                 }
             }
@@ -1353,47 +1376,6 @@ impl LiveView {
         window.focus(&self.focus, cx);
         self.follow_in_editor(start, window, cx);
         cx.notify();
-    }
-
-    /// A deletion restores the blank row. A replacement keeps the existing
-    /// paragraph separators so the new text can be inserted directly.
-    fn erase_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(range) = self.selection() else { return false };
-        self.empty_line_again(range, window, cx) || self.delete_selection(window, cx)
-    }
-
-    /// Clearing a whole paragraph should restore the row that typing
-    /// created. Remove its Markdown separator in the same undo step.
-    fn empty_line_again(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if range == (0..self.source.len()) { return false; }
-        let Some(i) = self.page.leaf_at(range.start) else { return false };
-        let leaf = &self.page.leaves[i];
-        let Kind::Text { block } = &leaf.kind else { return false };
-        let flow = &leaf.flow;
-        if flow.heading.is_some() || flow.text.is_empty() || !self.editor.read(cx).is_editable() {
-            return false;
-        }
-        let mut end = block.end.max(leaf.span.end);
-        if range.start != flow.source_for(0) { return false; }
-        if range.end != flow.source_for(flow.text.len()) {
-            // A drag from a trailing empty row includes its line breaks.
-            if range.end <= end || !self.source[end..range.end].bytes().all(|b| b == b'\n') {
-                return false;
-            }
-            end = range.end;
-        }
-        let gone = if self.source[..block.start].ends_with("\n\n") {
-            block.start - 1..end
-        } else if block.start == 0 && self.source[end..].starts_with("\n\n")
-            && !self.source[end..].bytes().all(|b| b == b'\n')
-        {
-            0..end + 1
-        } else {
-            return false;
-        };
-        self.anchor = None;
-        self.edit(gone, "", window, cx);
-        true
     }
 
     /// Whether the selection is drawn: while the page has the keys, and
@@ -1560,7 +1542,7 @@ impl LiveView {
         let view = self.scroll.bounds();
         if view.size.height <= px(0.) { return; }
         self.revealed = Some((self.revision, at));
-        let caret = caret_bounds(&g, local);
+        let caret = self.caret_metrics.bounds(&g, local);
         let margin = g.line_height().min(view.size.height / 5.);
         let delta = if caret.top() < view.top() {
             view.top() + margin - caret.top()
@@ -1623,7 +1605,10 @@ impl LiveView {
         let lines: usize = match shape {
             Shape::Text(i) | Shape::Code(i) => drawn(*i),
             Shape::Note { leaf, .. } => drawn(*leaf),
-            Shape::List(rows) => rows.iter().map(|r| drawn(r.leaf)).sum(),
+            Shape::List(rows) => {
+                let blanks = rows.windows(2).map(|p| self.between_items(p[0].leaf, p[1].leaf).len()).sum::<usize>();
+                rows.iter().map(|r| drawn(r.leaf)).sum::<usize>() + blanks
+            }
             Shape::Quote(leaves) => leaves.iter().map(|i| drawn(*i)).sum(),
             Shape::Table { rows, .. } => rows.len(),
             Shape::Other => {
@@ -1638,7 +1623,13 @@ impl LiveView {
                 }
             }
         };
-        px(lines.max(1) as f32 * line + size * 0.9)
+        // Blank rows are estimated separately. Only framed content needs
+        // additional space for controls and internal padding.
+        let inset = match shape {
+            Shape::Code(_) | Shape::Table { .. } | Shape::Other => size * 0.9,
+            _ => 0.,
+        };
+        px(lines.max(1) as f32 * line + inset)
     }
 
     /// Keep measurements with their content, rather than their old block
@@ -1685,7 +1676,7 @@ impl LiveView {
             let mut hash = std::collections::hash_map::DefaultHasher::new();
             self.source.get(previous.min(range.start)..range.end).hash(&mut hash);
             std::mem::discriminant(shape).hash(&mut hash);
-            (b == 0, b + 1 == self.page.blocks.len()).hash(&mut hash);
+            (b == 0, ends_flow(&self.page, &self.source, b)).hash(&mut hash);
             self.raw.as_ref().is_some_and(|raw| raw.start < range.end && range.start < raw.end).hash(&mut hash);
             if let Shape::Note { number, .. } = shape { number.hash(&mut hash); }
             let key = hash.finish();
@@ -1727,15 +1718,19 @@ impl LiveView {
         if std::mem::take(&mut self.dragging) {
             cx.notify();
         }
-        if let Some(drag) = self.image_drag.take() {
+        if let Some(drag) = self.image_drag.take()
+            && drag.width != drag.start
+        {
             let width = f32::from(drag.width).round() as u16;
+            self.commit_tx(cx);
             self.resize_image(&drag.image, Some(width.max(1)), window, cx);
+            self.commit_tx(cx);
         }
     }
 
     /// Whether the page is Split's, beside the editor (where the Markdown
     /// is already shown).
-    pub(super) fn in_split(&self, cx: &App) -> bool {
+    pub(crate) fn in_split(&self, cx: &App) -> bool {
         self.owner.upgrade().is_some_and(|app| app.read(cx).mode == crate::Mode::Split)
     }
 
@@ -1843,7 +1838,6 @@ impl LiveView {
             return false;
         };
         if !self.editor.read(cx).is_editable() { return true; }
-        self.anchor = None;
         if selection == (0..self.source.len()) {
             self.edit(selection, "", window, cx);
             return true;
@@ -1881,6 +1875,7 @@ impl LiveView {
         for range in Flow::merge_deletions(ranges) {
             self.edit(range, "", window, cx);
         }
+        self.anchor = None;
         true
     }
 
@@ -1909,9 +1904,12 @@ impl LiveView {
     fn select_all(&mut self, cx: &mut Context<Self>) {
         self.marked = None;
         if self.selection() == Some(0..self.source.len()) { return; }
-        if let Some(Spot::Leaf(i)) = self.spot() {
+        if let (Some(Spot::Leaf(i)), Some(caret)) = (self.spot(), self.caret) {
             let flow = &self.page.leaves[i].flow;
-            let line = flow.source_for(0)..flow.source_for(flow.text.len());
+            let at = flow.shown_for(caret);
+            let start = flow.text[..at].rfind('\n').map_or(0, |n| n + 1);
+            let end = flow.text[at..].find('\n').map_or(flow.text.len(), |n| at + n);
+            let line = flow.source_for(start)..flow.source_for(end);
             if !line.is_empty() && self.selection() != Some(line.clone()) {
                 self.anchor = Some(line.start);
                 self.caret = Some(line.end);
@@ -2163,9 +2161,8 @@ impl LiveView {
     /// Close the undo group the page has open in the editor, if any:
     /// what it brackets becomes one undo step there.
     pub(crate) fn commit_tx(&mut self, cx: &mut App) {
-        if self.tx_open {
+        if self.tx_kind.take().is_some() {
             self.editor.update(cx, |editor, _| editor.commit_undo_group());
-            self.tx_open = false;
             self.tx_spot = None;
         }
     }
@@ -2180,15 +2177,19 @@ impl LiveView {
         // spot bracket together in the editor's history, committed
         // when the burst pauses, moves spot, or undo is pressed.
         let now = Instant::now();
-        let continuing = self.tx_open
-            && self.last_edit.is_some_and(|at| now.duration_since(at).as_millis() <= UNDO_GROUP_MS)
-            && self.spot() == self.tx_spot;
-        if self.tx_open && !continuing {
+        let continuing = self.tx_kind == Some(self.edit_kind)
+            && (self.edit_kind == EditKind::Command
+                || (self.last_edit.is_some_and(|at| now.duration_since(at).as_millis() <= UNDO_GROUP_MS)
+                    && self.spot() == self.tx_spot));
+        if !continuing {
             self.commit_tx(cx);
-        }
-        if !self.tx_open {
-            self.editor.update(cx, |editor, _| editor.begin_undo_group());
-            self.tx_open = true;
+            // Remember the visible selection before replacing its Markdown.
+            let selection = self.caret_range().map(|range| {
+                let reversed = !range.is_empty() && self.caret == Some(range.start);
+                (range, reversed)
+            });
+            self.editor.update(cx, |editor, _| editor.begin_undo_group(selection));
+            self.tx_kind = Some(self.edit_kind);
         }
         self.last_edit = Some(now);
         self.picked = None;
@@ -2372,7 +2373,7 @@ impl LiveView {
             };
             let before = &self.source[..block_start];
             let top_blank = block_start > 0 && before.chars().all(|c| c == '\n');
-            if before.ends_with("\n\n\n") || top_blank {
+            if before.ends_with("\n\n") || top_blank {
                 self.edit_keeping_caret(block_start - 1..block_start, "", window, cx);
                 return;
             }
@@ -2421,11 +2422,28 @@ impl LiveView {
         }
     }
 
-    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+    /// Keep repeated single-character deletes together. A word, line or
+    /// selection deletion is one command, even if it edits several runs.
+    fn deleting(
+        &mut self,
+        kind: EditKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        self.edit_kind = if self.has_selection() || self.picked.is_some() { EditKind::Command } else { kind };
+        apply(self, window, cx);
+        if self.edit_kind == EditKind::Command {
+            self.commit_tx(cx);
+        }
+        self.edit_kind = EditKind::General;
+    }
+
+    fn backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picked.is_some() && self.remove_picked(false, window, cx) {
             return;
         }
-        if self.erase_selection(window, cx) {
+        if self.delete_selection(window, cx) {
             return;
         }
         // An empty line after another: just this line goes.
@@ -2450,11 +2468,11 @@ impl LiveView {
         self.delete_shown(flow.step(at, false)..at, window, cx);
     }
 
-    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picked.is_some() && self.remove_picked(true, window, cx) {
             return;
         }
-        if self.erase_selection(window, cx) {
+        if self.delete_selection(window, cx) {
             return;
         }
         if let Some(spot) = self.spot().filter(|s| self.spot_is_empty(*s)) {
@@ -2495,7 +2513,7 @@ impl LiveView {
         }
     }
 
-    /// Enter: a new paragraph, or in a list a new item like this one (on an
+    /// Enter: a new line, or in a list a new item like this one (on an
     /// empty item, the list ends and a paragraph starts). Marks around the
     /// caret close before the break and reopen after.
     fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
@@ -2523,8 +2541,7 @@ impl LiveView {
             Spot::Leaf(i) if matches!(self.page.leaves[i].kind, Kind::Quote { .. }) => {
                 let Kind::Quote { lead } = &self.page.leaves[i].kind else { return };
                 let between = format!("\n{}\n{lead}", lead.trim_end());
-                let (at, text) = flow.split_at(flow.shown_for(caret));
-                let text = text.replacen("\n\n", &between, 1);
+                let (at, text) = flow.split_with(flow.shown_for(caret), &between);
                 self.edit(at..at, &text, window, cx);
                 return;
             }
@@ -2544,13 +2561,11 @@ impl LiveView {
                 // Out of the list: the empty item becomes a new paragraph.
                 let line_end = self.source[item.line_start..].find('\n').map_or(self.source.len(), |n| item.line_start + n);
                 let from = item.line_start.saturating_sub(1);
-                // A trailing row gets its separator when typing starts.
-                let gap = if item.line_start == 0 { "" } else if line_end == self.source.len() { "\n" } else { "\n\n" };
+                let gap = if item.line_start == 0 { "" } else { "\n\n" };
                 self.edit(from..line_end, gap, window, cx);
                 return;
             }
-            let (at, text) = flow.split_at(flow.shown_for(caret));
-            let text = text.replacen("\n\n", &format!("\n{}", item.next_prefix), 1);
+            let (at, text) = flow.split_with(flow.shown_for(caret), &format!("\n{}", item.next_prefix));
             self.edit(at..at, &text, window, cx);
             return;
         }
@@ -2584,7 +2599,7 @@ impl LiveView {
         if flow.text.is_empty() {
             self.edit(caret..caret, "\n\n", window, cx);
         } else {
-            let (at, text) = flow.split_at(flow.shown_for(caret));
+            let (at, text) = flow.split_with(flow.shown_for(caret), "\n");
             self.edit(at..at, &text, window, cx);
         }
     }
@@ -2593,7 +2608,7 @@ impl LiveView {
         let anchor = {
             match (self.active_geometry(), self.caret_in_active()) {
                 (Some(g), Some(local)) => {
-                    let caret = caret_bounds(&g, local);
+                    let caret = self.caret_metrics.bounds(&g, local);
                     point(caret.left(), caret.bottom() + px(6.))
                 }
                 _ => point(px(100.), px(120.)),
@@ -2611,11 +2626,6 @@ impl LiveView {
         if shown.is_empty() {
             return;
         }
-        if shown == (0..flow.text.len())
-            && self.empty_line_again(flow.source_for(0)..flow.source_for(shown.end), window, cx)
-        {
-            return;
-        }
         for range in flow.delete_shown(shown) {
             self.edit(range, "", window, cx);
         }
@@ -2624,7 +2634,7 @@ impl LiveView {
     /// Delete back to the word's start (⌥⌫), or to the line's (⌘⌫); at the
     /// line's very start, join it to the line above as Backspace does.
     fn delete_back(&mut self, line: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.erase_selection(window, cx) {
+        if self.delete_selection(window, cx) {
             return;
         }
         let (Some(caret), Some(spot), Some(flow)) = (self.caret, self.spot(), self.active_flow()) else { return };
@@ -2640,7 +2650,7 @@ impl LiveView {
     }
 
     fn delete_forward(&mut self, line: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.erase_selection(window, cx) {
+        if self.delete_selection(window, cx) {
             return;
         }
         let (Some(caret), Some(flow)) = (self.caret, self.active_flow()) else { return };
@@ -2796,16 +2806,6 @@ impl LiveView {
         }
     }
 
-    /// At EOF there is no following block to reserve a separator for.
-    /// Include the last caret stop after the final newline, even on blur.
-    fn trailing_lines(&self) -> Vec<usize> {
-        let from = self.source.trim_end_matches(['\r', '\n']).len();
-        let mut lines = Vec::new();
-        if from == 0 { lines.push(0); }
-        lines.extend(self.source[from..].match_indices('\n').map(|(i, _)| from + i + 1));
-        lines
-    }
-
     // Where each block's content ends: its last line's end, which a
     // block's range can pass (a list's takes in the blank lines
     // after its last item). Blank lines are counted from there, so
@@ -2814,7 +2814,7 @@ impl LiveView {
         let blocks = &self.page.blocks;
         let mut ends = Vec::with_capacity(blocks.len());
         let mut leaf = 0;
-        for (range, _) in blocks {
+        for (range, shape) in blocks {
             while leaf < self.page.leaves.len() {
                 let span = &self.page.leaves[leaf].span;
                 if span.start < range.end || (span.start == range.end && span.end == range.end) {
@@ -2826,9 +2826,14 @@ impl LiveView {
             let end = (leaf > 0 && self.page.leaves[leaf - 1].span.start >= range.start)
                 .then(|| self.page.leaves[leaf - 1].span.end)
                 .unwrap_or(range.end);
-            ends.push(end);
+            ends.push(if matches!(shape, Shape::List(_)) { end } else { end.max(range.end) });
         }
         ends
+    }
+
+    fn between_items(&self, above: usize, below: usize) -> Vec<usize> {
+        let leaves = &self.page.leaves;
+        blank_lines(&self.source, leaves[above].span.end, leaves[below].span.start, false)
     }
 
     /// Empty rows use the same stops for keyboard movement and layout.
@@ -2836,11 +2841,16 @@ impl LiveView {
         let mut out = Vec::new();
         let mut previous_end = 0;
         let ends = self.content_ends();
-        for (b, (range, _)) in self.page.blocks.iter().enumerate() {
+        for (b, (range, shape)) in self.page.blocks.iter().enumerate() {
             out.extend(blank_lines(&self.source, previous_end, range.start, b == 0));
+            if let Shape::List(items) = shape {
+                for pair in items.windows(2) {
+                    out.extend(self.between_items(pair[0].leaf, pair[1].leaf));
+                }
+            }
             previous_end = ends[b];
         }
-        out.extend(self.trailing_lines());
+        out.extend(trailing_lines(&self.source));
         out
     }
 
@@ -3452,26 +3462,23 @@ impl LiveView {
         } else if self.editor.read(cx).is_editable()
             && matches!(self.page.blocks.last(), Some((_, Shape::Code(_) | Shape::Quote(_) | Shape::List(_) | Shape::Table { .. } | Shape::Note { .. })))
         {
-            // Typing on this row supplies the Markdown separator.
-            self.edit(end..end, "\n", window, cx);
+            // Avoid a lazy continuation of a list item or blockquote.
+            let separator = match self.page.blocks.last() {
+                Some((_, Shape::Quote(_) | Shape::List(_))) => "\n\n",
+                _ => "\n",
+            };
+            self.edit(end..end, separator, window, cx);
         }
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(to) = self.source_at(0) {
-            self.anchor = None;
-            self.caret = Some(to);
-            cx.notify();
-        }
+        self.anchor = None;
+        self.line_move(false, cx);
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(len) = self.active_flow().map(|f| f.text.len()) else { return };
-        if let Some(to) = self.source_at(len) {
-            self.anchor = None;
-            self.caret = Some(to);
-            cx.notify();
-        }
+        self.anchor = None;
+        self.line_move(true, cx);
     }
 
     fn stop_editing(&mut self, _: &StopEditing, window: &mut Window, cx: &mut Context<Self>) {
@@ -3511,93 +3518,6 @@ impl LiveView {
             cx.notify();
         } else {
             cx.propagate();
-        }
-    }
-
-    /// A line of text drawn from its flow, reporting its layout under `key`
-    /// so clicks, the caret and the selection can find its letters.
-    fn flow_node(flow: &Flow, key: u64) -> BlockNode {
-        Self::flow_node_selected(flow, key, None, px(680.), false)
-    }
-
-    /// The same, with drawn text `selected` selected: its highlight (a
-    /// `<mark>` colour) drops out there, or it would hide the selection.
-    fn flow_node_selected(flow: &Flow, key: u64, selected: Option<&Range<usize>>, line: Pixels, done: bool) -> BlockNode {
-        let mut marks = Vec::new();
-        for (range, mark) in &flow.marks {
-            match selected.filter(|s| mark.highlight.is_some() && s.start < range.end && range.start < s.end) {
-                Some(s) => {
-                    let mut plain = mark.clone();
-                    plain.highlight = None;
-                    if range.start < s.start {
-                        marks.push((range.start..s.start, mark.clone()));
-                    }
-                    marks.push((range.start.max(s.start)..range.end.min(s.end), plain));
-                    if s.end < range.end {
-                        marks.push((s.end..range.end, mark.clone()));
-                    }
-                }
-                None => marks.push((range.clone(), mark.clone())),
-            }
-        }
-        if done {
-            // Marks only cover styled runs. Fill the plain portions too.
-            let strike = gpui_kit::base::text::editor_host::TextMark { strikethrough: true, ..Default::default() };
-            let mut from = 0;
-            let mut plain = Vec::new();
-            for (run, mark) in &mut marks {
-                if from < run.start { plain.push((from..run.start, strike.clone())); }
-                mark.strikethrough = true;
-                from = from.max(run.end);
-            }
-            if from < flow.text.len() { plain.push((from..flow.text.len(), strike)); }
-            marks.extend(plain);
-            marks.sort_by_key(|(r, _)| r.start);
-        }
-        marks.retain(|(r, m)| !r.is_empty() && *m != gpui_kit::base::text::editor_host::TextMark::default());
-        let mut paragraph = Paragraph::default();
-        // Text, and images in it: each run of text with its own marks.
-        let mut from = 0;
-        let run = |paragraph: &mut Paragraph, range: Range<usize>| {
-            if range.is_empty() {
-                return;
-            }
-            let marks = marks
-                .iter()
-                .filter(|(r, _)| r.start < range.end && range.start < r.end)
-                .map(|(r, m)| (r.start.max(range.start) - range.start..r.end.min(range.end) - range.start, m.clone()))
-                .collect();
-            paragraph.push(InlineNode::new(flow.text[range].to_string()).marks(marks));
-        };
-        // Pixels, or `50%` of the line (in pixels: a relative size would be
-        // of the image's own box).
-        let length = |value: &Option<String>| -> Option<DefiniteLength> {
-            let value = value.as_deref()?.trim();
-            match value.strip_suffix('%') {
-                Some(percent) => percent.trim().parse::<f32>().ok().map(|p| (line * (p / 100.)).into()),
-                None => value.trim_end_matches("px").parse::<f32>().ok().map(|p| px(p).min(line).into()),
-            }
-        };
-        for picture in &flow.images {
-            run(&mut paragraph, from..picture.shown.start);
-            let mut image = gpui_kit::base::text::editor_host::ImageNode::default();
-            image.url = picture.url.clone().into();
-            image.alt = (!picture.alt.is_empty()).then(|| picture.alt.clone().into());
-            image.width = length(&picture.width);
-            image.height = length(&picture.height);
-            // Its own size, at most the line's width (a photo is often far
-            // wider).
-            if image.width.is_none() && image.height.is_none() {
-                image.width = Some(line.min(px(240.)).into());
-            }
-            paragraph.push(InlineNode::image(image));
-            from = picture.shown.end;
-        }
-        run(&mut paragraph, from..flow.text.len());
-        let paragraph = paragraph.with_leaf_key(key);
-        match flow.heading {
-            Some(level) => BlockNode::Heading { level, children: paragraph, span: None },
-            None => BlockNode::Paragraph(paragraph),
         }
     }
 }
@@ -3667,6 +3587,11 @@ impl Render for LiveView {
             }),
         };
         let reading = typography::current(cx);
+        if gap.is_some() || self.has_selection() {
+            self.caret_metrics = CaretMetrics::for_body(window, reading.font.family(cx), px(reading.size as f32));
+        } else {
+            self.caret_metrics = CaretMetrics::default();
+        }
         self.sync_heights(window, cx);
         if let Some(at) = self.height_jump.get() {
             self.reveal(at, cx);
@@ -3675,6 +3600,7 @@ impl Render for LiveView {
             let (owner, editor) = (self.owner.clone(), self.editor_id);
             let images = self.base.clone();
             RenderContext::from_app(cx)
+                .with_markdown_extensions(super::source_layout().into())
                 .with_body_font_size(px(reading.size as f32))
                 // Images in the text, from beside the note as the reader finds them.
                 .with_image_source(move |uri| {
@@ -3704,9 +3630,8 @@ impl Render for LiveView {
         });
         let muted = cx.theme().muted_foreground;
         let weak = cx.entity().downgrade();
-        let count = self.page.blocks.len();
         let mut rows: Vec<AnyElement> = Vec::new();
-        let trailing = self.trailing_lines();
+        let trailing = trailing_lines(&self.source);
         let mut gap_placed = gap.is_some_and(|at| trailing.contains(&at));
         // The width of a line of text, for images in the text.
         let line_width = self.line_width();
@@ -3716,7 +3641,7 @@ impl Render for LiveView {
         let line = |leaf: usize, first: bool, last: bool, rows_window: &mut Window, cx: &mut App| {
             let entry = &self.page.leaves[leaf];
             let done = matches!(&entry.kind, Kind::Item(item) if matches!(item.checkbox, Some((_, true))));
-            let node = Self::flow_node_selected(&entry.flow, leaf_key(leaf), selected.get(&leaf), line_width, done);
+            let node = flow_node_selected(&entry.flow, leaf_key(leaf), selected.get(&leaf), line_width, done);
             let position = FlowPosition::at(&[&node], 0, last).first(first);
             let element = node.render_with_id(("live-line", leaf), position, &render_context, rows_window, cx);
             let weak = weak.clone();
@@ -3734,7 +3659,7 @@ impl Render for LiveView {
         // An empty row keeps the same geometry and mouse handler whether
         // focused, selected, or idle.
         let blank = |at: usize, first: bool, rows_window: &mut Window, cx: &mut App| {
-            let node = Self::flow_node(&Flow::empty(at), BLANK_LEAF + at as u64);
+            let node = flow_node(&Flow::empty(at), BLANK_LEAF + at as u64);
             let position = FlowPosition::at(&[&node], 0, true).first(first);
             let element = node.render_with_id(("live-blank", at), position, &render_context, rows_window, cx);
             let weak = weak.clone();
@@ -3783,7 +3708,7 @@ impl Render for LiveView {
                 rows.push(blank(at, rows.is_empty(), window, cx));
                 gap_placed = true;
             }
-            let (first, last) = (b == 0, b + 1 == count);
+            let (first, last) = (b == 0, ends_flow(&self.page, &self.source, b));
             // A new paragraph on a blank line inside this block (the
             // blank line of a loose list, say): drawn in the block, at
             // its line, not after every block on the page. Lists and
@@ -3823,8 +3748,19 @@ impl Render for LiveView {
                     let style = render_context.style();
                     let (bar, quoted_text) = (style.border(), style.muted_foreground());
                     let mut drawn: Vec<(Option<(usize, bool)>, AnyElement)> = Vec::new();
+                    let mut previous = None;
                     for row in items {
                         let leaf = row.leaf;
+                        if let Some(above) = previous {
+                            for at in self.between_items(above, leaf) {
+                                drawn.push((None, blank(at, false, window, cx)));
+                                if gap_inside == Some(at) {
+                                    gap_inside = None;
+                                    gap_placed = true;
+                                }
+                            }
+                        }
+                        previous = Some(leaf);
                         if let Some(at) = gap_inside
                             && self.page.leaves[leaf].span.start > at
                         {
@@ -3883,7 +3819,7 @@ impl Render for LiveView {
                         drawn.push((row.quote, element));
                     }
                     // Quoted rows in a run share one bar down their side.
-                    let mut list = v_flex().w_full().gap_1().pt_1().pb_2();
+                    let mut list = v_flex().w_full();
                     let mut drawn = drawn.into_iter().peekable();
                     while let Some((quote, element)) = drawn.next() {
                         let Some((depth, in_item)) = quote else {
@@ -3899,7 +3835,6 @@ impl Render for LiveView {
                             div().w_full().pl(px(at)).child(
                                 v_flex()
                                     .w_full()
-                                    .gap_1()
                                     .border_l_2()
                                     .border_color(bar)
                                     .pl(px(reading.size as f32 * 0.9))
@@ -3911,13 +3846,13 @@ impl Render for LiveView {
                     list.into_any_element()
                 }
                 Shape::Quote(leaves) => {
-                    let mut children: Vec<BlockNode> = leaves.iter().map(|i| Self::flow_node_selected(&self.page.leaves[*i].flow, leaf_key(*i), selected.get(i), line_width, false)).collect();
+                    let mut children: Vec<BlockNode> = leaves.iter().map(|i| flow_node_selected(&self.page.leaves[*i].flow, leaf_key(*i), selected.get(i), line_width, false)).collect();
                     if let Some(at) = gap_inside {
                         let pos = leaves
                             .iter()
                             .position(|i| self.page.leaves[*i].span.start > at)
                             .unwrap_or(children.len());
-                        children.insert(pos, Self::flow_node(&Flow::empty(at), BLANK_LEAF + at as u64));
+                        children.insert(pos, flow_node(&Flow::empty(at), BLANK_LEAF + at as u64));
                         gap_inside = None;
                         gap_placed = true;
                     }
@@ -3977,7 +3912,7 @@ impl Render for LiveView {
                                 line = line.child(cell);
                                 continue;
                             };
-                            let node = Self::flow_node_selected(&self.page.leaves[leaf].flow, leaf_key(leaf), selected.get(&leaf), line_width, false);
+                            let node = flow_node_selected(&self.page.leaves[leaf].flow, leaf_key(leaf), selected.get(&leaf), line_width, false);
                             let position = FlowPosition::at(&[&node], 0, true).first(true);
                             let text = node.render_with_id(("live-cell-text", leaf), position, &render_context, window, cx);
                             let weak = weak.clone();
@@ -4043,7 +3978,6 @@ impl Render for LiveView {
                         }
                         frame = frame.child(line);
                     }
-                    let element = div().w_full().pb(px(reading.size as f32 * 0.9)).child(frame);
                     let group: SharedString = format!("live-table-{b}").into();
                     // Notion's + bars: one beside the table adds a column,
                     // one under it adds a row. They show while the pointer is
@@ -4065,7 +3999,7 @@ impl Render for LiveView {
                             .on_click(cx.listener(move |this, _, window, cx| this.table_op(start, 0, 0, op, window, cx)))
                             .child(Icon::new(IconName::Plus).xsmall())
                     };
-                    let table = div().flex_1().min_w_0().child(element);
+                    let table = div().flex_1().min_w_0().child(frame);
                     v_flex()
                         .id(("live-table-row", b))
                         .group(group.clone())
@@ -4083,7 +4017,7 @@ impl Render for LiveView {
                                 h_flex()
                                     .w_full()
                                     .gap_1()
-                                    .child(bar("live-add-row", TableOp::AddRow, "Add Row").flex_1().h(px(16.)).mt_neg_1())
+                                    .child(bar("live-add-row", TableOp::AddRow, "Add Row").flex_1().h(px(16.)))
                                     .child(div().w(px(16.))),
                             )
                         })
@@ -4110,7 +4044,7 @@ impl Render for LiveView {
                     let preview = preview_of.map(|text| match mermaid_code(&text) {
                         Some(code) => rich::mermaid_preview(&code, self.owner.clone(), cx),
                         None => {
-                            let view = TextView::markdown(("live-raw-preview", b), text).selectable(false).w_full();
+                            let view = gpui_markdown::view(("live-raw-preview", b), text).selectable(false);
                             let view = typography::style(view, cx);
                             let view = rich::decorate(view, self.owner.clone(), self.editor_id, self.base.clone(), range.start, 0);
                             // A formula or HTML on a panel like the Markdown's.
@@ -4127,7 +4061,6 @@ impl Render for LiveView {
                                 .into_any_element()
                         }
                     });
-                    let gap_after = render_context.style().paragraph_gap();
                     let code = div()
                         .id(("live-code-row", b))
                         .w_full()
@@ -4143,7 +4076,6 @@ impl Render for LiveView {
                             .w_full()
                             .items_stretch()
                             .gap_4()
-                            .when(!last, |row| row.mb(gap_after))
                             .child(div().flex_1().min_w_0().child(code))
                             .child(div().flex_1().min_w_0().flex().child(preview))
                             .into_any_element(),
@@ -4151,9 +4083,8 @@ impl Render for LiveView {
                     }
                 }
                 Shape::Other => {
-                    let view = TextView::markdown(("live-view", b), self.source[range.clone()].to_string())
-                        .selectable(false)
-                        .w_full();
+                    let view = gpui_markdown::view(("live-view", b), self.source[range.clone()].to_string())
+                        .selectable(false);
                     let view = typography::style(view, cx);
                     let base = self.base.clone();
                     let image_base = base.clone();
@@ -4184,7 +4115,6 @@ impl Render for LiveView {
                     let is_mermaid = mermaid.is_some();
                     let group: SharedString = format!("live-block-{b}").into();
                     let theme = cx.theme().clone();
-                    let gap_after = render_context.style().paragraph_gap();
                     div()
                         .id(("live-block", b))
                         .group(group.clone())
@@ -4206,7 +4136,10 @@ impl Render for LiveView {
                         })
                         // A diagram: drawn with an Edit button on its toolbar.
                         .when_some(mermaid.filter(|_| editable), |block, code| {
-                            block.child(div().w_full().pb(gap_after).child(rich::mermaid_view(&code, self.owner.clone(), edit.clone(), cx)))
+                            block.child(rich::mermaid_view(
+                                &code, &self.source[range.clone()], self.owner.clone(), self.editor_id,
+                                Some(range.clone()), Some(edit.clone()), cx,
+                            ))
                         })
                         // Math, HTML…: an Edit button at the top right on hover.
                         .when(!is_mermaid && editable && !picture, |block| {
@@ -4974,11 +4907,11 @@ impl Render for LiveView {
             .id("live-page")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(|this, _: &Backspace, w, cx| this.deleting(EditKind::Backspace, w, cx, Self::backspace)))
             .on_action(cx.listener(Self::toggle_markdown))
             .on_action(cx.listener(Self::open_actions))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::context_actions))
-            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(|this, _: &Delete, w, cx| this.deleting(EditKind::Delete, w, cx, Self::delete)))
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::soft_break))
             .on_action(cx.listener(|this, _: &Left, _, cx| {
@@ -5002,10 +4935,18 @@ impl Render for LiveView {
             }))
             .on_action(cx.listener(|this, _: &Indent, w, cx| this.indent(false, w, cx)))
             .on_action(cx.listener(|this, _: &Outdent, w, cx| this.indent(true, w, cx)))
-            .on_action(cx.listener(|this, _: &DeleteWordBack, w, cx| this.delete_back(false, w, cx)))
-            .on_action(cx.listener(|this, _: &DeleteLineBack, w, cx| this.delete_back(true, w, cx)))
-            .on_action(cx.listener(|this, _: &DeleteWordForward, w, cx| this.delete_forward(false, w, cx)))
-            .on_action(cx.listener(|this, _: &DeleteLineForward, w, cx| this.delete_forward(true, w, cx)))
+            .on_action(cx.listener(|this, _: &DeleteWordBack, w, cx| {
+                this.deleting(EditKind::Command, w, cx, |page, w, cx| page.delete_back(false, w, cx))
+            }))
+            .on_action(cx.listener(|this, _: &DeleteLineBack, w, cx| {
+                this.deleting(EditKind::Command, w, cx, |page, w, cx| page.delete_back(true, w, cx))
+            }))
+            .on_action(cx.listener(|this, _: &DeleteWordForward, w, cx| {
+                this.deleting(EditKind::Command, w, cx, |page, w, cx| page.delete_forward(false, w, cx))
+            }))
+            .on_action(cx.listener(|this, _: &DeleteLineForward, w, cx| {
+                this.deleting(EditKind::Command, w, cx, |page, w, cx| page.delete_forward(true, w, cx))
+            }))
             .on_action(cx.listener(|this, _: &WordLeft, _, cx| this.moving(false, cx, |t, cx| t.word_move(false, cx))))
             .on_action(cx.listener(|this, _: &WordRight, _, cx| this.moving(false, cx, |t, cx| t.word_move(true, cx))))
             .on_action(cx.listener(|this, _: &LineStart, _, cx| this.moving(false, cx, |t, cx| t.line_move(false, cx))))
@@ -5040,7 +4981,7 @@ impl Render for LiveView {
             }))
             .on_action(cx.listener(|this, _: &Cut, w, cx| {
                 if this.copy(false, cx) {
-                    this.erase_selection(w, cx);
+                    this.deleting(EditKind::Command, w, cx, |page, w, cx| { page.delete_selection(w, cx); });
                 } else { cx.propagate(); }
             }))
             .on_action(cx.listener(|this, _: &Paste, w, cx| this.paste(w, cx)))
@@ -5208,7 +5149,7 @@ impl EntityInputHandler for LiveView {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let local = self.caret_in_active()?;
-        Some(caret_bounds(&self.active_geometry()?, local))
+        Some(self.caret_metrics.bounds(&self.active_geometry()?, local))
     }
 
     fn character_index_for_point(&mut self, at: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -5221,13 +5162,9 @@ impl EntityInputHandler for LiveView {
 impl LiveView {
     fn insert_text(&mut self, range: Option<Range<usize>>, text: &str, shortcuts: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editor.read(cx).is_editable() { return; }
-        let replacing_text = range.is_none() && self.selection().is_some_and(|r| self.page.leaf_at(r.start).is_some());
         if range.is_none() {
-            if text.is_empty() {
-                self.erase_selection(window, cx);
-                return;
-            }
             self.delete_selection(window, cx);
+            if text.is_empty() { return; }
         }
         let (Some(caret), Some(shown)) = (self.caret, self.shown_text()) else { return };
         // `/` on an empty line: the insert menu, as in the editor.
@@ -5243,7 +5180,6 @@ impl LiveView {
         } else {
             text
         };
-        let typed = range.is_none();
         // An empty code block: its closing fence starts where the code would.
         // What's typed goes on a line of its own before it.
         let text = match self.spot() {
@@ -5282,67 +5218,26 @@ impl LiveView {
             }
             None => caret..caret,
         };
-        // On an empty line: a paragraph of its own, apart from the blocks
-        // around it.
-        if typed && !replacing_text
-            && let Some(Spot::Gap(at)) = self.spot()
-            && quote_line(&self.source, at).is_none()
+        // A paste can place a virtual caret just past an image's closing
+        // tag. Only that position needs a line ending before the new text.
+        if !text.is_empty() && target.is_empty() && matches!(self.spot(), Some(Spot::Gap(_)))
+            && !on_blank_line(&self.source, caret)
+            && self.page.blocks.iter().any(|(r, shape)| r.end == caret && matches!(shape, Shape::Other))
         {
-            let before = &self.source[..at];
-            let after = &self.source[at..];
-            // Trailing rows have no hidden separator. Turning one into a
-            // paragraph needs a separator above, but none below it.
-            if after.bytes().all(|b| b == b'\n') && (at == 0 || before.ends_with('\n')) {
-                let prefix = if before.trim().is_empty() { "" } else { "\n" };
-                self.edit(at..at, &format!("{prefix}{text}"), window, cx);
-                return;
-            }
-            // Empty lines above stay empty lines: past them, the one blank
-            // line Markdown needs (none at the very top).
-            let top = self.page.blocks.first().is_none_or(|(r, _)| at < r.start);
-            let from = self.page.blocks.iter().rev().find(|(r, _)| r.end <= at).map_or(0, |(r, _)| r.end);
-            let to = self.page.blocks.iter().find(|(r, _)| r.start > at).map_or(self.source.len(), |(r, _)| r.start);
-            let rows_above = blank_lines(&self.source, from, to, top).into_iter().filter(|r| *r < at).count();
-            let blank_above = before.len() - before.trim_end_matches('\n').len();
-            let blank_above = blank_above.saturating_sub(1);
-            let need = if top { rows_above } else { rows_above + 1 };
-            let prefix = if self.page.in_block(at) {
-                // A blank line inside a block (a list just left): apart from
-                // what's above, no more.
-                if before.ends_with("\n\n") { String::new() } else if before.ends_with('\n') { "\n".into() } else { "\n\n".into() }
-            } else if !before.ends_with('\n') && at > 0 {
-                "\n".repeat(need + 1)
-            } else {
-                "\n".repeat(need.saturating_sub(blank_above))
-            };
-            let prefix = prefix.as_str();
-            let suffix = if after.is_empty() || after.starts_with("\n\n") { "" } else if after.starts_with('\n') { "\n" } else { "\n\n" };
-            self.edit(at..at, &format!("{prefix}{text}{suffix}"), window, cx);
-            self.caret = Some(at + prefix.len() + text.len());
-            self.tx_spot = self.spot();
-            cx.notify();
+            self.edit(target, &format!("\n{text}"), window, cx);
             return;
         }
         if target.is_empty() && text.is_empty() { return; }
         if text.is_empty() {
             self.anchor = Some(target.start);
             self.caret = Some(target.end);
-            self.erase_selection(window, cx);
+            self.delete_selection(window, cx);
         } else {
             self.anchor = None;
             self.edit(target, text, window, cx);
         }
     }
 
-}
-
-/// The caret at `index`: as tall as the font, centred in the line box as
-/// GPUI centres the letters.
-pub(crate) fn caret_bounds(geometry: &LeafGeometry, index: usize) -> Bounds<Pixels> {
-    let (line, height) = (geometry.line_height(), geometry.caret_height());
-    let mut top = geometry.position_for_index(index);
-    top.y += (line - height) / 2.;
-    Bounds::new(top, size(px(1.5), height))
 }
 
 /// Where `range` of `old` is in `new`, when what changed between them is
@@ -5376,36 +5271,20 @@ fn previews(block: &str) -> bool {
 fn mermaid_code(block: &str) -> Option<String> {
     let (first, rest) = block.split_once('\n')?;
     let fence = first.trim_start();
-    let lang = fence.trim_start_matches(['`', '~']).trim();
+    let lang = fence.trim_start_matches(['`', '~']).split_whitespace().next()?;
     if !(fence.starts_with("```") || fence.starts_with("~~~")) || !crate::diagram::is_mermaid(Some(lang)) {
         return None;
     }
+    let marker = fence.chars().next()?;
+    let length = fence.chars().take_while(|c| *c == marker).count();
     let body = rest.trim_end();
-    let body = body.strip_suffix("```").or_else(|| body.strip_suffix("~~~")).unwrap_or(body);
-    Some(body.trim_end_matches('\n').to_string() + "\n")
-}
-
-/// The empty lines drawn between `from` (a block's end) and `to` (the next
-/// block's start, or the note's end): where each starts. Between two
-/// blocks one blank line is the gap Markdown needs, so it isn't one of
-/// them; at the very top every blank line is.
-fn blank_lines(source: &str, from: usize, to: usize, top: bool) -> Vec<usize> {
-    let Some(gap) = source.get(from..to).filter(|_| from < to) else { return Vec::new() };
-    let mut starts: Vec<usize> = Vec::new();
-    if top && from == 0 && to > 0 {
-        starts.push(0);
-    }
-    for (i, c) in gap.char_indices() {
-        if c == '\n' && from + i + 1 < to {
-            starts.push(from + i + 1);
-        }
-    }
-    // Only blank lines count (a block's own last line can end in spaces).
-    starts.retain(|&at| source[at..].split('\n').next().is_some_and(|line| line.trim().is_empty()));
-    if !top {
-        starts.pop();
-    }
-    starts
+    let last = body.rsplit('\n').next()?.trim();
+    let body = if last.len() >= length && last.chars().all(|c| c == marker) {
+        body.rsplit_once('\n').map_or("", |(content, _)| content)
+    } else {
+        body
+    };
+    Some(body.trim_end_matches(['\r', '\n']).to_string() + "\n")
 }
 
 fn on_blank_line(text: &str, at: usize) -> bool {
@@ -5475,7 +5354,7 @@ mod tests {
         let source = "First\n\nSecond\n";
         assert!(super::blank_lines(source, 8, 7, false).is_empty());
         assert!(super::blank_lines(source, 7, 7, false).is_empty());
-        assert_eq!(super::blank_lines("First\n\n\nSecond", 5, 8, false), vec![6]);
+        assert_eq!(super::blank_lines("First\n\n\nSecond", 5, 8, false), vec![6, 7]);
     }
 
     #[test]
@@ -5492,6 +5371,7 @@ mod tests {
     fn diagrams_and_formulas_preview_while_edited() {
         let diagram = "```mermaid\nflowchart LR\n  a --> b\n```";
         assert_eq!(super::mermaid_code(diagram).as_deref(), Some("flowchart LR\n  a --> b\n"));
+        assert_eq!(super::mermaid_code("~~~~Mermaid width=75.0%\r\nflowchart TD\r\n~~~~").as_deref(), Some("flowchart TD\n"));
         assert_eq!(super::mermaid_code("```rust\nfn a() {}\n```"), None);
         assert!(super::previews(diagram) && super::previews("$$\nx^2\n$$") && super::previews("<details>\nmore\n</details>"));
         assert!(!super::previews("Plain **text**") && !super::previews("- item"));

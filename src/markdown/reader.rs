@@ -1,11 +1,12 @@
 //! Bounded Markdown parsing and layout for large documents. Only visible sections
 //! are parsed. The outer variable-height list owns scrolling, never the document.
+pub use gpui_markdown::sections::Section;
+#[cfg(test)]
+use gpui_markdown::sections::SECTION_BYTES;
 use gpui_kit::component::text::TextView;
 use gpui_kit::{prelude::FluentBuilder, *};
 use std::{ops::Range, path::PathBuf, sync::Arc};
 
-const SECTION_BYTES: usize = 2048;
-const EXTENSION_BYTES: usize = 16 * 1024;
 /// Notes below 2 MiB use the editable live page (its re-reads after
 /// an edit are incremental now, so typing stays local); larger notes
 /// use the section-based reader to keep opening and scrolling bounded.
@@ -20,39 +21,6 @@ pub const TEXT_INSET_Y: f32 = 8.;
 /// front, which stalls on files this big. Below it, long lines wrap like the
 /// reading view does.
 pub const NO_WRAP_BYTES: usize = 4 * 1024 * 1024;
-
-/// Look ahead only at extension openers, within a fixed parsing budget.
-fn extension_end(source: &str, offset: usize) -> Option<usize> {
-    let rest = &source[offset..];
-    let first = rest.split_inclusive('\n').next()?;
-    let trimmed = first.trim();
-    if trimmed.starts_with("$$") {
-        if trimmed.len() > 4 && trimmed[2..].contains("$$") { return Some(offset + first.len()); }
-        let mut bytes = first.len();
-        for line in rest[first.len()..].split_inclusive('\n') {
-            bytes += line.len();
-            if bytes > EXTENSION_BYTES { return None; }
-            if line.trim_start().starts_with("$$") { return Some(offset + bytes); }
-        }
-    } else if let Some(marker) = trimmed.strip_prefix("> [!") {
-        let end = marker.find(']')?;
-        crate::callout::Kind::parse(&marker[..end])?;
-        let mut bytes = first.len();
-        for line in rest[first.len()..].split_inclusive('\n') {
-            if !line.trim_start().starts_with('>') { break; }
-            bytes += line.len();
-            if bytes > EXTENSION_BYTES { return None; }
-        }
-        return Some(offset + bytes);
-    }
-    None
-}
-
-pub struct Section {
-    range: Range<usize>,
-    prefix: String,
-    suffix: String,
-}
 
 pub struct LargeReader {
     source: Arc<String>,
@@ -91,16 +59,14 @@ struct SplitBlock {
 
 impl SplitSection {
     fn new(text: String, cx: &mut App) -> Self {
-        let mut options = markdown::ParseOptions::gfm();
-        options.constructs.math_flow = true;
-        options.constructs.math_text = true;
+        let options = gpui_markdown::parse_options();
         let tree = markdown::to_mdast(&text, &options).ok();
         let nodes: Vec<_> = tree.as_ref().and_then(|tree| tree.children()).into_iter().flatten().collect();
         // Keep reference links working when a section's blocks render separately.
         let definitions: String = nodes.iter().filter(|node| matches!(node, markdown::mdast::Node::Definition(_)))
             .filter_map(|node| node.position()).map(|p| format!("\n\n{}", &text[p.start.offset..p.end.offset])).collect();
         let mut ranges: Vec<_> = nodes.iter().filter(|node| !matches!(node, markdown::mdast::Node::Definition(_)))
-            .filter_map(|node| node.position().map(|p| p.start.offset..p.end.offset)).collect();
+            .flat_map(|node| gpui_markdown::images::block_ranges(node, &text)).collect();
         if tree.is_none() { ranges.push(0..text.len()); }
         let blocks = ranges.into_iter().map(|range| {
             let source = format!("{}{}", &text[range.clone()], definitions);
@@ -124,9 +90,16 @@ fn split_section(
     let cache = window.use_keyed_state(("split-section", index), cx, |_, cx| SplitSection::new(text.clone(), cx));
     cache.update(cx, |cache, cx| {
         if cache.text != text { *cache = SplitSection::new(text, cx); }
-        let mut content = gpui_kit::component::v_flex().w_full().gap(rems(0.75));
+        let mut content = gpui_kit::component::v_flex().w_full();
+        let mut previous = 0;
+        let line_height = window.pixel_snap(px(crate::typography::current(cx).size as f32 * 1.618));
         for block in &mut cache.blocks {
             let range = block.range.clone();
+            let blanks = gpui_markdown::rows::blank_lines(&cache.text, previous, range.start, previous == 0);
+            previous = range.end;
+            if !blanks.is_empty() {
+                content = content.child(div().h(line_height * blanks.len() as f32));
+            }
             let prefix = section.prefix.len();
             let map = |at: usize| section.range.start + at.saturating_sub(prefix).min(section.range.len());
             let source_range = map(range.start)..map(range.end);
@@ -190,111 +163,8 @@ fn split_section(
 }
 
 impl LargeReader {
-    /// Indexing runs on the file-loading worker; no Markdown AST is constructed.
     pub fn index(source: &str) -> Vec<Section> {
-        let mut sections = Vec::new();
-        let mut start = 0;
-        let mut offset = 0;
-        let mut fence: Option<(char, usize, String)> = None;
-        let mut prefix = String::new();
-        let mut protected_end = 0;
-        for line in source.split_inclusive('\n') {
-            if offset >= protected_end && fence.is_none() {
-                if let Some(end) = extension_end(source, offset) {
-                    // Keep an equation or small callout in one parsing unit.
-                    if offset > start {
-                        sections.push(Section { range: start..offset, prefix, suffix: String::new() });
-                        prefix = String::new();
-                        start = offset;
-                    }
-                    protected_end = end;
-                }
-            }
-            // Flush before the next line exceeds the synchronous parsing budget.
-            // Prefer paragraph boundaries below, but never require an enormous
-            // paragraph or a single long line to be laid out as one element.
-            if offset >= protected_end && offset > start && offset - start + line.len() > SECTION_BYTES {
-                let suffix = fence
-                    .as_ref()
-                    .map(|(c, n, _)| format!("\n{}\n", c.to_string().repeat(*n)))
-                    .unwrap_or_default();
-                sections.push(Section {
-                    range: start..offset,
-                    prefix,
-                    suffix,
-                });
-                prefix = fence
-                    .as_ref()
-                    .map(|(_, _, opening)| format!("{opening}\n"))
-                    .unwrap_or_default();
-                start = offset;
-            }
-            let trimmed = line.trim_start_matches(' ');
-            if line.len() - trimmed.len() <= 3 {
-                let marker = trimmed.chars().next().unwrap_or(' ');
-                if marker == '`' || marker == '~' {
-                    let count = trimmed.chars().take_while(|c| *c == marker).count();
-                    if count >= 3 && count <= 128 {
-                        match &fence {
-                            Some((open, length, _))
-                                if *open == marker
-                                    && count >= *length
-                                    && trimmed[count..].trim().is_empty() =>
-                            {
-                                fence = None
-                            }
-                            None => {
-                                fence = Some((
-                                    marker,
-                                    count,
-                                    trimmed.trim_end().chars().take(256).collect(),
-                                ))
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            let end = offset + line.len();
-            while offset >= protected_end && end - start > SECTION_BYTES {
-                let mut boundary = start + SECTION_BYTES;
-                while !source.is_char_boundary(boundary) {
-                    boundary -= 1;
-                }
-                let suffix = fence
-                    .as_ref()
-                    .map(|(c, n, _)| format!("\n{}\n", c.to_string().repeat(*n)))
-                    .unwrap_or_default();
-                sections.push(Section {
-                    range: start..boundary,
-                    prefix,
-                    suffix,
-                });
-                prefix = fence
-                    .as_ref()
-                    .map(|(_, _, opening)| format!("{opening}\n"))
-                    .unwrap_or_default();
-                start = boundary;
-            }
-            offset = end;
-            if offset >= protected_end && offset - start >= SECTION_BYTES / 2 && line.trim().is_empty() && fence.is_none() {
-                sections.push(Section {
-                    range: start..offset,
-                    prefix,
-                    suffix: String::new(),
-                });
-                prefix = String::new();
-                start = offset;
-            }
-        }
-        if start < source.len() {
-            sections.push(Section {
-                range: start..source.len(),
-                prefix,
-                suffix: String::new(),
-            });
-        }
-        sections
+        gpui_markdown::sections::index(source)
     }
 
     pub fn reveal_source(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -444,6 +314,10 @@ impl Render for LargeReader {
                 &source[section.range.clone()],
                 section.suffix
             );
+            // A section boundary consumes the newline ending its last block.
+            // Preserve any additional blank lines before the next section.
+            let rows = text.lines().rev().take_while(|line| line.trim().is_empty()).count();
+            let row_height = window.pixel_snap(px(crate::typography::current(cx).size as f32 * 1.618));
             let image_base = base.clone();
             let link_controls = controls.clone();
             div()
@@ -455,7 +329,7 @@ impl Render for LargeReader {
                 // Breathing room above the first section and below the last;
                 // part of the list, so it scrolls away with the text.
                 .when(index == 0, |d| d.pt(px(TEXT_INSET_Y)))
-                .when(index == last, |d| d.pb(px(TEXT_INSET_Y)))
+                .pb(row_height * rows as f32 + if index == last { px(TEXT_INSET_Y) } else { px(0.) })
                 .child(
                     div().w_full().child(if split && controls.is_some() {
                         split_section(index, text, section, controls.as_ref().unwrap(), base.clone(),
@@ -463,7 +337,7 @@ impl Render for LargeReader {
                     } else {
                         match &highlighted {
                             Some((section, state)) if *section == index => TextView::new(state),
-                            _ => TextView::markdown(("section", index), text),
+                            _ => gpui_markdown::view(("section", index), text),
                         }
                             .map(|view| crate::typography::style(view, cx))
                             .map(|view| {

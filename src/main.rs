@@ -4,26 +4,20 @@
 
 mod app_icon;
 mod brand;
-mod callout;
-mod math;
-mod diagram;
 mod export;
 mod files;
 mod file_icons;
 mod find;
 mod focus;
 mod http;
-mod live;
 mod logging;
 mod lock;
 mod links;
 mod wiki;
-mod markdown_edit;
+mod markdown;
 mod media;
 mod outline;
 mod palette;
-mod reader;
-mod rich;
 mod search;
 mod session;
 mod settings;
@@ -34,6 +28,8 @@ mod ui;
 mod update;
 mod workspaces;
 
+use crate::markdown::{callout, diagram, live, math, reader, rich};
+use gpui_markdown::{edit as markdown_edit, top_level_blocks};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{ResizeHandleContext, ResizeHandleState, Transition, transition};
 extern crate gpui_kit as gpui;
@@ -358,23 +354,6 @@ impl Render for SidebarResize {
     }
 }
 
-/// The note's top-level blocks as source ranges, in the order the reader
-/// lists them (one list item each): the same parser, with the reader's
-/// options.
-fn top_level_blocks(source: &str) -> Vec<std::ops::Range<usize>> {
-    let mut options = markdown::ParseOptions::gfm();
-    options.constructs.math_flow = true;
-    options.constructs.math_text = true;
-    let Ok(tree) = markdown::to_mdast(source, &options) else {
-        return Vec::new();
-    };
-    tree.children()
-        .into_iter()
-        .flatten()
-        .filter_map(|node| node.position().map(|p| p.start.offset..p.end.offset))
-        .collect()
-}
-
 /// The source offset under `point` in a reader: the block whose rows it's
 /// on, then the line within that block at the same fraction of its height.
 fn source_at_point(source: &str, list: &ListState, point: Point<Pixels>) -> Option<usize> {
@@ -572,7 +551,7 @@ struct Enso {
     palette: Option<palette::Palette>,
     controls: Option<rich::Controls>,
     closing_controls: Option<rich::Controls>,
-    image_resize: Option<rich::ImageResize>,
+    media_resize: Option<rich::MediaResize>,
     outline_hover: Option<(EntityId, f32)>,
     outline_bounds: Arc<std::sync::Mutex<Bounds<Pixels>>>,
     closing_palette: Option<palette::Palette>,
@@ -731,7 +710,7 @@ impl Enso {
             palette: None,
             controls: None,
             closing_controls: None,
-            image_resize: None,
+            media_resize: None,
             outline_hover: None,
             outline_bounds: Arc::new(std::sync::Mutex::new(Bounds::default())),
             closing_palette: None,
@@ -4607,9 +4586,16 @@ impl Render for Enso {
             .on_action(cx.listener(|this, _: &OpenInsertMenu, w, cx| {
                 if !this.open_insert_menu(w, cx) { cx.propagate(); }
             }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.move_image_resize(event,cx)))
-            .on_mouse_up(MouseButton::Left,cx.listener(|this,_,w,cx|this.finish_image_resize(w,cx)))
-            .on_mouse_up_out(MouseButton::Left,cx.listener(|this,_,w,cx|this.finish_image_resize(w,cx)))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.move_media_resize(event,cx)))
+            // Finish before a grip, toolbar or split-preview link can consume
+            // the release or turn the end of a drag into a click.
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, w, cx| {
+                if event.button == MouseButton::Left && this.media_resize.is_some() {
+                    this.finish_media_resize(w, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_up_out(MouseButton::Left,cx.listener(|this,_,w,cx|this.finish_media_resize(w,cx)))
             .on_action(cx.listener(|this, _: &OpenFile, w, cx| this.pick(false, w, cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, w, cx| this.pick(true, w, cx)))
             .on_action(cx.listener(|this, _: &NewFile, w, cx| this.new_file(w, cx)))
@@ -6437,22 +6423,30 @@ mod transition_tests {
         assert_eq!(text(cx), source.replace("the  umbrella", "the blue umbrella"));
         // The block written elsewhere is untouched, spacing and all.
         assert!(text(cx).contains("<mark color=\"blue\">kept</mark>  exactly"));
-        // Enter starts a new paragraph; typing fills it.
+        // Enter starts a new line. Typing fills it.
         cx.simulate_keystrokes(handle, "end enter");
         cx.simulate_input(handle, "Then go.");
         draw(cx, handle);
-        assert!(text(cx).contains("the blue umbrella.\n\nThen go.\n\n<mark"), "{}", text(cx));
+        assert!(text(cx).contains("the blue umbrella.\nThen go.\n\n<mark"), "{}", text(cx));
         // Backspace at its start joins it back.
+        let before_join = text(cx);
         cx.simulate_keystrokes(handle, "home backspace");
         draw(cx, handle);
         assert!(text(cx).contains("the blue umbrella.Then go.\n\n<mark"), "{}", text(cx));
-        // Undo: edits made in a quick run undo together; redo brings them back.
+        // Undo the join independently of the preceding typing burst.
         let edited = text(cx);
-        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
-        cx.simulate_keystrokes(handle, &format!("{primary}-z"));
+        let (undo, redo) = if cfg!(target_os = "macos") { ("cmd-z", "cmd-shift-z") } else { ("ctrl-z", "ctrl-y") };
+        cx.simulate_keystrokes(handle, undo);
+        draw(cx, handle);
+        assert_eq!(text(cx), before_join);
+        assert_eq!(cx.update(|cx| live.read(cx).caret_for_test()), before_join.find("Then go."));
+        cx.simulate_keystrokes(handle, undo);
         draw(cx, handle);
         assert_eq!(text(cx), source);
-        cx.simulate_keystrokes(handle, &format!("{primary}-shift-z"));
+        cx.simulate_keystrokes(handle, redo);
+        draw(cx, handle);
+        assert_eq!(text(cx), before_join);
+        cx.simulate_keystrokes(handle, redo);
         draw(cx, handle);
         assert_eq!(text(cx), edited);
         // Focus elsewhere (the sidebar, say): the block shows rendered again.
@@ -6499,7 +6493,7 @@ mod transition_tests {
         cx.simulate_keystrokes(handle, "enter");
         cx.simulate_input(handle, "Caption");
         draw(cx, handle);
-        assert_eq!(text(cx), "Before\n\n![one](a.png)\n\nCaption\n\n<img src=\"b.png\" width=\"30%\" />\n\nAfter\n");
+        assert_eq!(text(cx), "Before\n\n![one](a.png)\nCaption\n\n<img src=\"b.png\" width=\"30%\" />\n\nAfter\n");
         cx.simulate_keystrokes(handle, "cmd-z");
         draw(cx, handle);
         assert_eq!(text(cx), source);
@@ -6510,8 +6504,7 @@ mod transition_tests {
         draw(cx, handle);
         assert_eq!(text(cx), "Before\n\n<img src=\"b.png\" width=\"30%\" />\n\nAfter\n");
         assert_eq!(cx.update(|cx| live.read(cx).caret_for_test()), Some("Before".len()));
-        // Backspace at the start of the line after a picture picks it first,
-        // then removes it.
+        // Backspace removes the blank row, then picks the image, then removes it.
         cx.update_window(handle, |_, window, cx| {
             let focus = live.read(cx).focus.clone();
             window.focus(&focus, cx);
@@ -6521,7 +6514,10 @@ mod transition_tests {
         draw(cx, handle);
         cx.simulate_keystrokes(handle, "backspace");
         draw(cx, handle);
-        assert_eq!(text(cx), "Before\n\n<img src=\"b.png\" width=\"30%\" />\n\nAfter\n");
+        assert_eq!(text(cx), "Before\n\n<img src=\"b.png\" width=\"30%\" />\nAfter\n");
+        assert!(picked(cx).is_none());
+        cx.simulate_keystrokes(handle, "backspace");
+        draw(cx, handle);
         assert!(picked(cx).is_some());
         cx.simulate_keystrokes(handle, "backspace");
         draw(cx, handle);
@@ -6529,7 +6525,7 @@ mod transition_tests {
         // Undo brings it back.
         cx.simulate_keystrokes(handle, "cmd-z");
         draw(cx, handle);
-        assert_eq!(text(cx), "Before\n\n<img src=\"b.png\" width=\"30%\" />\n\nAfter\n");
+        assert_eq!(text(cx), "Before\n\n<img src=\"b.png\" width=\"30%\" />\nAfter\n");
     }
 
     #[gpui_kit::test]
@@ -6958,17 +6954,20 @@ mod transition_tests {
         assert_eq!(second(cx), on_empty);
         assert_eq!(keys(cx, "down"), Some(6));
         assert_eq!(keys(cx, "down"), Some(7));
+        assert_eq!(keys(cx, "down"), Some(8));
         assert_eq!(keys(cx, "down"), Some(9));
+        assert_eq!(keys(cx, "left"), Some(8));
         assert_eq!(keys(cx, "left"), Some(7));
         assert_eq!(keys(cx, "left"), Some(6));
         assert_eq!(keys(cx, "left"), Some(5));
         assert_eq!(keys(cx, "right"), Some(6));
-        assert_eq!(keys(cx, "right right"), Some(9));
+        assert_eq!(keys(cx, "right right right"), Some(9));
+        assert_eq!(keys(cx, "left"), Some(8));
         assert_eq!(keys(cx, "left"), Some(7));
         // Typed on the second: the first stays an empty line above it.
         cx.simulate_input(handle, "x");
         draw(cx, handle);
-        assert_eq!(text(cx), "First\n\n\nx\n\nSecond\n");
+        assert_eq!(text(cx), "First\n\nx\n\nSecond\n");
         // Its letter gone, it's an empty line again; Backspace on an empty
         // line takes just that line.
         cx.simulate_keystrokes(handle, "backspace");
@@ -7241,7 +7240,7 @@ mod transition_tests {
         let rect = cx.update(|cx| live.read(cx).hovered_image_for_test()).expect("the image's handles");
         // Its toolbar too: the same one as an image's on its own line.
         assert!(gpui_kit::VisualTestContext::from_window(handle, cx).debug_bounds("image-edit-button").is_some());
-        let grip = gpui_kit::point(rect.right() - gpui_kit::px(6.), rect.center().y);
+        let grip = gpui_kit::point(rect.right() - gpui_kit::px(6.), rect.top() + gpui_kit::px(4.));
         let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
         visual.simulate_event(gpui_kit::MouseDownEvent { position: grip, button: gpui_kit::MouseButton::Left, modifiers: gpui_kit::Modifiers::none(), click_count: 1, first_mouse: false });
         visual.simulate_event(gpui_kit::MouseMoveEvent { position: gpui_kit::point(grip.x - gpui_kit::px(100.), grip.y), pressed_button: Some(gpui_kit::MouseButton::Left), modifiers: gpui_kit::Modifiers::none() });
@@ -7499,7 +7498,7 @@ mod transition_tests {
         });
         let dir = std::env::temp_dir().join(format!("enso-resize-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let picture = image::RgbImage::from_pixel(400, 600, image::Rgb([180, 120, 60]));
+        let picture = image::RgbImage::from_pixel(400, 4000, image::Rgb([180, 120, 60]));
         picture.save(dir.join("pic.png")).unwrap();
         let mut source = String::new();
         for n in 0..30 {
@@ -7525,13 +7524,16 @@ mod transition_tests {
         let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
         cx.update(|cx| editor.update(cx, |e, cx| e.set_selected_range(0..0, cx)));
         cx.run_until_parked();
-        // The image in the middle of the window.
+        // Only the top portion of this tall image is in the viewport.
         let top = gpui_kit::VisualTestContext::from_window(handle, cx).debug_bounds("image-frame").expect("the image").top();
         cx.update(|cx| live.read(cx).set_scroll_for_test(top - gpui_kit::px(200.)));
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         let before = cx.update(|cx| live.read(cx).scroll_for_test());
         let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
-        let grip = visual.debug_bounds("image-handle-right").expect("the image's handle").center();
+        let frame = visual.debug_bounds("image-frame").unwrap();
+        let viewport = cx.update(|cx| live.read(cx).view_for_test());
+        assert!(frame.center().y > viewport.bottom(), "{frame:?} in {viewport:?}");
+        let grip = gpui_kit::point(frame.right() - gpui_kit::px(6.), frame.top() + gpui_kit::px(12.));
         visual.simulate_event(gpui_kit::MouseDownEvent { position: grip, button: gpui_kit::MouseButton::Left, modifiers: gpui_kit::Modifiers::none(), click_count: 1, first_mouse: false });
         for step in 1..=6 {
             let at = gpui_kit::point(grip.x - gpui_kit::px(20. * step as f32), grip.y);
@@ -7544,6 +7546,7 @@ mod transition_tests {
         visual.simulate_event(gpui_kit::MouseUpEvent { position: end, button: gpui_kit::MouseButton::Left, modifiers: gpui_kit::Modifiers::none(), click_count: 1 });
         for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
         assert_eq!(cx.update(|cx| live.read(cx).scroll_for_test()), before, "after letting go");
+        assert!(!cx.update(|cx| editor.read(cx).value().contains("width=\"50%\"")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7849,7 +7852,7 @@ mod transition_tests {
         // Enter there: the bold closes before the break and reopens after it.
         cx.simulate_keystrokes(handle, "enter");
         draw(cx, handle);
-        assert_eq!(text(cx), "# Title\n\nSome __boX__\n\n__ld__ words.\n");
+        assert_eq!(text(cx), "# Title\n\nSome __boX__\n__ld__ words.\n");
         // Backspace at a heading's start makes it a paragraph.
         caret_at(cx, 2);
         cx.simulate_keystrokes(handle, "home backspace");
@@ -8058,8 +8061,8 @@ mod transition_tests {
         cx.simulate_input(handle, "now");
         draw(cx, handle);
         assert_eq!(text(cx), "First line now\n\nSecond **bold** line\n");
-        // A selection across both lines joins them when deleted.
-        cx.simulate_keystrokes(handle, "shift-down");
+        // Select through the empty row and into the second line.
+        cx.simulate_keystrokes(handle, "shift-down shift-down");
         draw(cx, handle);
         cx.simulate_keystrokes(handle, "backspace");
         draw(cx, handle);
@@ -8128,7 +8131,7 @@ mod transition_tests {
         cx.simulate_keystrokes(handle, "down");
         cx.simulate_input(handle, "After");
         draw(cx, handle);
-        assert!(text(cx).ends_with("```\n\nAfter"), "{:?}", text(cx));
+        assert!(text(cx).ends_with("```\nAfter"), "{:?}", text(cx));
     }
 
     #[gpui_kit::test]
@@ -8275,9 +8278,9 @@ mod transition_tests {
         let (handle, live, editor) = open!(source, source.find("|\n").unwrap() + 1);
         cx.simulate_keystrokes(handle, "backspace");
         draw(cx, handle);
-        let expected = "- [x] Dia one\n- [x] Crest two\n\n- [x] Yab three\n- [x] Phi four\n";
+        let expected = "- [x] Dia one\n- [x] Crest two\n\n\n- [x] Yab three\n- [x] Phi four\n";
         assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), expected);
-        let blank = expected.find("Crest two\n").unwrap() + "Crest two\n".len();
+        let blank = source.find('|').unwrap();
         assert_eq!(cx.update(|cx| live.read(cx).caret_for_test()), Some(blank));
         assert_eq!(cx.update(|cx| live.read(cx).spot_for_test()), format!("Some(Gap({blank}))"));
         assert_between!(live, expected, "Crest", "Yab");
@@ -8375,9 +8378,9 @@ mod transition_tests {
         assert_eq!(range(cx), Some(start..start + 4));
         cx.simulate_keystrokes(handle, "backspace");
         draw(cx, handle);
-        let at = start - 1;
+        let at = start;
         assert_eq!(range(cx), Some(at..at));
-        assert_eq!(text(cx), format!("{}\n\n\n", &source[..at]));
+        assert_eq!(text(cx), source.replace("asas", ""));
         let caret = cx.update(|cx| live.read(cx).caret_bounds_for_test()).unwrap();
         assert!((caret.center().y - left.y).abs() < px(2.), "caret {caret:?}, original row {para:?}");
         assert!((caret.left() - para.left()).abs() < px(2.));
@@ -8622,7 +8625,8 @@ mod transition_tests {
             ("**one**\n\n**two**", 3..12, "backspace", "**owo**"),
             ("A👩‍💻B", 12..12, "backspace", "AB"),
             ("A👩‍💻B", 1..1, "delete", "AB"),
-            ("One\n\nTwo", 3..3, "delete", "OneTwo"),
+            ("One\n\nTwo", 3..3, "delete", "One\nTwo"),
+            ("One\nTwo", 3..3, "delete", "OneTwo"),
             ("A\n\n\n\nB", 3..3, "delete", "A\n\n\nB"),
             ("hello world!", 6..11, "shift-enter", "hello   \n!"),
             ("```\nabcdef\n```", 6..6, "shift-enter", "```\nab\ncdef\n```"),
@@ -8631,7 +8635,7 @@ mod transition_tests {
             ("# Heading\n\nBody\n\n", 3..3, "all", ""),
             ("\n\n\n", 1..1, "all", ""),
             ("```\n```", 4..4, "paste", "```\nXY\n```"),
-            ("First\n", 6..6, "paste", "First\n\nXY"),
+            ("First\n", 6..6, "paste", "First\nXY"),
             ("- one\n- two", 11..11, "exit", "- one\n- two\n\nXY"),
             ("Keep **bold**\n\nnext suffix", 5..19, "backspace", "Keep  suffix"),
             ("**abcd**\n\n*efgh*", 4..13, "backspace", "**ab***gh*"),
@@ -8762,6 +8766,138 @@ mod transition_tests {
     }
 
     #[gpui_kit::test]
+    fn live_heading_spacing_comes_only_from_source_rows(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let source = "# Report\n\n### First\nName: Example\nX: https://example.com\n### Second\nBody\n\n\n## Third\n- Apple\n- Pear\n\n- Plum\n#### Last\nEnd";
+        let (handle, view, live, editor) = open_live(cx, source, 2);
+        for mode in [Mode::Read, Mode::Split] {
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| app.set_mode(mode, window, cx));
+            }).unwrap();
+            for _ in 0..3 { draw(cx, handle); cx.run_until_parked(); }
+            cx.update(|cx| {
+                let page = live.read(cx);
+                let row = |at| page.drawn_at_for_test(at).unwrap_or_else(|| panic!("{mode:?} no row at {at}"));
+                let at = |label: &str| source.find(label).unwrap();
+                let blank = row(at("### First") - 1);
+                let body = row(at("Body"));
+                assert!((blank.size.height - body.size.height).abs() < px(1.));
+                // The two-line paragraph shares one text layout. Adjacent
+                // layouts meet, even when they have different font sizes.
+                let rows = [
+                    row(at("Report")), blank, row(at("First")), row(at("Name")),
+                    row(at("Second")), body, row(at("## Third") - 2),
+                    row(at("## Third") - 1), row(at("Third")), row(at("Apple")),
+                    row(at("Pear")), row(at("- Plum") - 1), row(at("Plum")),
+                    row(at("Last")), row(at("End")),
+                ];
+                assert!((rows[3].size.height - body.size.height * 2.).abs() < px(1.));
+                assert!(rows[0].size.height > body.size.height);
+                let gaps = rows.windows(2).map(|pair| pair[1].top() - pair[0].bottom()).collect::<Vec<_>>();
+                assert!(gaps.iter().all(|gap| gap.abs() < px(1.)), "{mode:?} extra gaps {gaps:?}");
+                assert_eq!(editor.read(cx).value().as_ref(), source);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_source_lines_keep_their_rows_in_view_and_split(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let source = "### Identity\nName: Govi\nX: https://example.com\n\n\nAlias";
+        let start = source.find("Name").unwrap();
+        let second = source.find("X:").unwrap();
+        let alias = source.find("Alias").unwrap();
+        let (handle, view, live, editor) = open_live(cx, source, start);
+        for mode in [Mode::Read, Mode::Split] {
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| app.set_mode(mode, window, cx));
+            }).unwrap();
+            draw(cx, handle);
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.focus(&live.read(cx).focus.clone(), cx);
+                live.update(cx, |page, _| page.set_caret_for_test(start));
+            }).unwrap();
+            for _ in 0..3 { draw(cx, handle); }
+            let caret = |cx: &mut TestAppContext| {
+                draw(cx, handle);
+                cx.update(|cx| {
+                    let page = live.read(cx);
+                    page.caret_bounds_for_test().unwrap_or_else(|| panic!("{mode:?} {:?}", page.spot_for_test()))
+                })
+            };
+            let first = caret(cx);
+            let mut y = vec![first.top()];
+            for offset in [second, alias - 2, alias - 1, alias] {
+                cx.simulate_keystrokes(handle, "down");
+                let bounds = caret(cx);
+                assert_eq!(cx.update(|cx| live.read(cx).caret_for_test()), Some(offset));
+                assert!((bounds.left() - first.left()).abs() < px(1.));
+                y.push(bounds.top());
+            }
+            let height = y[1] - y[0];
+            assert!(height >= first.size.height, "{y:?}");
+            assert!(y.windows(2).all(|pair| (pair[1] - pair[0] - height).abs() < px(2.)), "{y:?}");
+            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), source);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_first_character_stays_at_the_blank_caret(cx: &mut TestAppContext) {
+        use crate::typography;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        for (before, after, size) in [
+            ("- [x] done\n\nPrevious paragraph\n\n", "", 16),
+            ("First\n", "", 12),
+            ("First\n\n\n", "", 24),
+            ("First\n", "\n\n", 18),
+            ("# Title\n", "", 16),
+            ("", "", 16),
+            ("\n\n", "", 16),
+            ("First\n", "\n\nNext", 16),
+            ("\n", "\nNext", 16),
+            ("", "\n\nNext", 16),
+        ] {
+            cx.update(|cx| typography::set(typography::ReadingStyle { size, ..Default::default() }, false, cx).unwrap());
+            let source = format!("{before}{after}");
+            let (handle, _view, live, editor) = open_live(cx, &source, before.len());
+            let caret = |cx: &mut TestAppContext| {
+                draw(cx, handle);
+                cx.update(|cx| live.read(cx).caret_bounds_for_test()).unwrap()
+            };
+            let empty = caret(cx);
+            for _ in 0..2 {
+                cx.simulate_input(handle, "a");
+                let typed = caret(cx);
+                let start = cx.update(|cx| live.read(cx).caret_for_test().unwrap() - 1);
+                let row = cx.update(|cx| live.read(cx).text_bounds_for_test(start));
+                assert_eq!(row.left(), empty.left(), "{source:?}");
+                assert_eq!(typed.center().y, empty.center().y, "{source:?} {empty:?} -> {typed:?}");
+                assert_eq!(typed.size.height, empty.size.height, "{source:?}");
+                cx.simulate_keystrokes(handle, "backspace");
+                assert_eq!(caret(cx), empty, "{source:?}");
+                assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), source);
+            }
+            cx.update_window(handle, |_, window, _| window.remove_window()).unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
     fn live_clear_paragraph_above_two_empty_rows(cx: &mut TestAppContext) {
         use gpui_kit::{VisualTestContext, point};
         cx.update(|cx| {
@@ -8792,7 +8928,7 @@ mod transition_tests {
             let caret = cx.update(|cx| live.read(cx).caret_bounds_for_test()).unwrap();
             assert!((caret.center().y - original.center().y).abs() < px(2.), "{key}: {caret:?} vs {original:?}");
             assert!((caret.left() - original.left()).abs() < px(2.), "{key}");
-            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), source.replace("\nasas", ""), "{key}");
+            assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), source.replace("asas", ""), "{key}");
             cx.simulate_input(handle, "next");
             draw(cx, handle);
             assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), source.replace("asas", "next"), "{key}");
@@ -8845,7 +8981,7 @@ mod transition_tests {
         });
         let source = "abcdefghijk\n\nx\n\nabcdefghijk\n\n".repeat(40);
         let (handle, _view, live, _) = open_live(cx, &source, 8);
-        cx.simulate_keystrokes(handle, "down down");
+        cx.simulate_keystrokes(handle, "down down down down");
         draw(cx, handle);
         assert_eq!(cx.update(|cx| live.read(cx).caret_range()), Some(24..24));
         cx.simulate_keystrokes(handle, if cfg!(target_os = "macos") { "cmd-down" } else { "ctrl-end" });
@@ -8856,6 +8992,105 @@ mod transition_tests {
             assert!(view.top() <= caret.top() && caret.bottom() <= view.bottom(), "{caret:?} outside {view:?}");
             cx.simulate_keystrokes(handle, "enter");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn live_undo_line_clear_restores_the_typed_row(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let blank = "- [x] Yab pending\n- [x] Dia done\n\n";
+        let typed = "this is a fast burst of typing on a blank row";
+        let filled = format!("{blank}{typed}");
+        for (pause, undo) in [(false, "cmd-z"), (true, "cmd-z"), (false, "ctrl-z")] {
+            let (handle, _view, live, editor) = open_live(cx, blank, blank.len());
+            let state = |cx: &mut TestAppContext| {
+                draw(cx, handle);
+                cx.update(|cx| {
+                    let page = live.read(cx);
+                    (editor.read(cx).value().to_string(), page.caret_range(), page.caret_bounds_for_test())
+                })
+            };
+            let empty = state(cx);
+            for ch in typed.chars() {
+                cx.simulate_input(handle, &ch.to_string());
+            }
+            let before = state(cx);
+            assert_eq!(before.0, filled);
+            assert_eq!(before.1, Some(filled.len()..filled.len()));
+            assert_eq!(before.2.unwrap().top(), empty.2.unwrap().top());
+            if pause {
+                cx.update(|cx| live.update(cx, |live, cx| live.commit_tx(cx)));
+            }
+            cx.simulate_keystrokes(handle, "cmd-backspace");
+            assert_eq!(state(cx), empty);
+            cx.simulate_keystrokes(handle, undo);
+            assert_eq!(state(cx), before, "pause={pause}, undo={undo}");
+            cx.simulate_keystrokes(handle, undo);
+            assert_eq!(state(cx), empty);
+            cx.simulate_keystrokes(handle, "cmd-shift-z");
+            assert_eq!(state(cx), before);
+            cx.simulate_keystrokes(handle, "cmd-shift-z");
+            assert_eq!(state(cx), empty);
+            cx.simulate_keystrokes(handle, undo);
+            cx.simulate_input(handle, "!");
+            assert_eq!(state(cx).0, format!("{filled}!"));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_undo_separates_deletion_and_preserves_selection_direction(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_view_keys(cx);
+            crate::live::init(cx);
+            crate::settings::init(cx);
+        });
+        let undo = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
+        let source = "- [x] done\n\nword\n\n";
+        let start = source.find("word").unwrap();
+        let end = start + "word".len();
+        let (handle, view, live, editor) = open_live(cx, source, end);
+        let text = |cx: &mut TestAppContext| cx.update(|cx| editor.read(cx).value().to_string());
+        cx.simulate_input(handle, "ing");
+        cx.simulate_keystrokes(handle, "backspace backspace");
+        assert_eq!(text(cx), source.replace("word", "wordi"));
+        cx.simulate_input(handle, "!");
+        cx.simulate_keystrokes(handle, undo);
+        assert_eq!(text(cx), source.replace("word", "wordi"));
+        cx.simulate_keystrokes(handle, undo);
+        assert_eq!(text(cx), source.replace("word", "wording"));
+        assert_eq!(cx.update(|cx| live.read(cx).caret_range()), Some(end + 3..end + 3));
+        cx.simulate_keystrokes(handle, undo);
+        assert_eq!(text(cx), source);
+        draw(cx, handle);
+
+        // A real backward selection survives undo, including its direction.
+        // The separator before the word never becomes part of the selection.
+        cx.simulate_keystrokes(handle, "shift-home backspace");
+        assert_eq!(text(cx), source.replace("word", ""));
+        cx.simulate_keystrokes(handle, undo);
+        draw(cx, handle);
+        assert_eq!(text(cx), source);
+        assert_eq!(cx.update(|cx| live.read(cx).caret_range()), Some(start..end));
+        assert_eq!(cx.update(|cx| live.read(cx).caret_for_test()), Some(start));
+
+        // Delete in View, then undo in Edit using the same history.
+        cx.simulate_keystrokes(handle, "delete");
+        assert_eq!(text(cx), source.replace("word", ""));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| app.set_mode(Mode::Edit, window, cx));
+        }).unwrap();
+        draw(cx, handle);
+        cx.simulate_keystrokes(handle, undo);
+        draw(cx, handle);
+        assert_eq!(text(cx), source);
+        assert_eq!(cx.update(|cx| editor.read(cx).selected_range()), start..end);
+        assert_eq!(cx.update(|cx| editor.read(cx).cursor()), start);
     }
 
     #[gpui_kit::test]

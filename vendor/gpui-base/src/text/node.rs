@@ -2895,7 +2895,7 @@ impl CodeBlock {
 
         gapped(
             block,
-            if options.is_last {
+            if options.is_last || node_cx.markdown_extensions.preserve_line_breaks {
                 rems(0.)
             } else {
                 style.paragraph_gap()
@@ -3644,12 +3644,12 @@ fn rule_space(body_font_size: Pixels) -> Pixels {
     body_font_size * 1.6
 }
 
-/// The gap below a block: a paragraph gap, unless nothing follows it.
-fn block_gap(options: &NodeRenderOptions, style: &TextViewStyle) -> Rems {
-    if options.in_list || options.is_last {
+/// When source rows supply the spacing, blocks contribute only their content.
+fn block_gap(options: &NodeRenderOptions, node_cx: &NodeContext) -> Rems {
+    if node_cx.markdown_extensions.preserve_line_breaks || options.in_list || options.is_last {
         rems(0.)
     } else {
-        style.paragraph_gap()
+        node_cx.style.paragraph_gap()
     }
 }
 
@@ -4474,7 +4474,7 @@ impl BlockNode {
         };
 
         div()
-            .pb(block_gap(options, style))
+            .pb(block_gap(options, node_cx))
             .w_full()
             .child(body)
             // Custom actions row (e.g. copy / download) rendered below the
@@ -4668,7 +4668,7 @@ impl BlockNode {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let mb = block_gap(&options, &node_cx.style);
+        let mb = block_gap(&options, node_cx);
 
         match self {
             BlockNode::Root {
@@ -4725,7 +4725,8 @@ impl BlockNode {
                 // collapse like CSS margins. A heading right after another one
                 // belongs to the same section and stays close. Nested in a
                 // list item, a heading sits flush with the item.
-                let top = if options.is_first || options.depth > 0 {
+                let source_spacing = node_cx.markdown_extensions.preserve_line_breaks;
+                let top = if source_spacing || options.is_first || options.depth > 0 {
                     px(0.)
                 } else {
                     match options.prev {
@@ -4738,7 +4739,7 @@ impl BlockNode {
                         .max(px(0.)),
                     }
                 };
-                let bottom = if options.is_last {
+                let bottom = if source_spacing || options.is_last {
                     px(0.)
                 } else {
                     text_size * HEADING_BOTTOM_GAP
@@ -4915,6 +4916,20 @@ impl BlockNode {
                 )
             }
             BlockNode::HorizontalRule { .. } => {
+                if node_cx.markdown_extensions.preserve_line_breaks {
+                    // A rule occupies its own source line, including at the
+                    // start or end of a separately rendered section.
+                    let height = window
+                        .text_style()
+                        .line_height
+                        .to_pixels(body_font_size(node_cx, window).into(), window.rem_size());
+                    return div()
+                        .h(window.pixel_snap(height))
+                        .flex()
+                        .items_center()
+                        .child(div().w_full().bg(node_cx.style.border()).h(px(1.)))
+                        .into_any_element();
+                }
                 // A section break: a hairline with more room around it than
                 // a paragraph gap. The previous block's own gap counts toward
                 // the space above, as with headings.

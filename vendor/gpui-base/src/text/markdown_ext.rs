@@ -250,6 +250,7 @@ pub struct MarkdownExtensions {
     enable_mdx: bool,
     enable_frontmatter: bool,
     disable_raw_html: bool,
+    pub(crate) preserve_line_breaks: bool,
     block_parsers: Vec<Arc<MarkdownBlockParserFn>>,
     block_renderers: HashMap<SharedString, Arc<MarkdownBlockRenderFn>>,
     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
@@ -299,6 +300,14 @@ impl MarkdownExtensions {
     /// `<https://example.com>` are not HTML and still render as links.
     pub fn raw_html(mut self, enabled: bool) -> Self {
         self.disable_raw_html = !enabled;
+        self.bump_revision();
+        self
+    }
+
+    /// Keep source line breaks and leave inter-block spacing to source rows.
+    /// Applies to both parsed documents and individually rendered blocks.
+    pub fn preserve_line_breaks(mut self) -> Self {
+        self.preserve_line_breaks = true;
         self.bump_revision();
         self
     }
@@ -427,6 +436,7 @@ impl MarkdownExtensions {
             && self.enable_mdx == other.enable_mdx
             && self.enable_frontmatter == other.enable_frontmatter
             && self.disable_raw_html == other.disable_raw_html
+            && self.preserve_line_breaks == other.preserve_line_breaks
             && self.block_parsers.len() == other.block_parsers.len()
             && self.block_renderers.len() == other.block_renderers.len()
             && self.inline_parsers.len() == other.inline_parsers.len()

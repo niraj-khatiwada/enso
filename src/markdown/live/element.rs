@@ -99,7 +99,7 @@ impl Element for LiveElement {
                 let Some(offset) = key.checked_sub(BLANK_LEAF) else { continue };
                 let at = offset as usize;
                 if range.contains(&at) || (!starts_empty && at == range.end) {
-                    let mut mark = super::caret_bounds(geometry, 0);
+                    let mut mark = view.caret_metrics.bounds(geometry, 0);
                     mark.size.width = geometry.line_height() * 0.32;
                     if view.scroll.bounds().intersects(&mark) {
                         window.paint_quad(fill(mark, cx.theme().selection));
@@ -111,7 +111,7 @@ impl Element for LiveElement {
         if !focused { return; }
         let (Some(key), Some(local)) = (view.active_key(), view.caret_in_active()) else { return };
         if let Some(geometry) = self.geometry.borrow().get(&key) {
-            let caret = super::caret_bounds(geometry, local);
+            let caret = view.caret_metrics.bounds(geometry, local);
             if view.scroll.bounds().intersects(&caret) {
                 window.paint_quad(fill(caret, cx.theme().caret));
             }

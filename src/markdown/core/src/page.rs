@@ -344,7 +344,6 @@ impl Page {
         true
     }
 
-    #[cfg(test)]
     pub fn read(source: &str) -> Self {
         Self::read_with_raw(source, None)
     }
@@ -405,9 +404,10 @@ impl Page {
     fn read_tree(source: &str, tree: &Node, raw: Option<Range<usize>>) -> Self {
         let mut page = Page::default();
         let mut raw_placed = false;
-        for node in tree.children().into_iter().flatten() {
-            let Some(position) = node.position() else { continue };
-            let range = position.start.offset..position.end.offset;
+        let blocks = tree.children().into_iter().flatten().flat_map(|node| {
+            crate::images::block_ranges(node, source).map(move |range| (node, range))
+        });
+        for (node, range) in blocks {
             // The raw Markdown: one block of text where these blocks were.
             if let Some(raw) = raw.as_ref().filter(|r| range.start < r.end.max(r.start + 1) && r.start < range.end.max(range.start + 1)) {
                 if !raw_placed {
@@ -416,6 +416,29 @@ impl Page {
                     page.leaves.push(Leaf { span: raw.clone(), flow, kind: Kind::Code { lang: Some("markdown".into()), lead: String::new() } });
                     page.blocks.push((raw.clone(), Shape::Code(page.leaves.len() - 1)));
                 }
+                continue;
+            }
+            // An image-only line is its own block. Reparse the intervening
+            // text only, so typing between images keeps an editable caption.
+            if node.position().is_some_and(|p| p.start.offset != range.start || p.end.offset != range.end) {
+                let part = &source[range.clone()];
+                let image = node.children().into_iter().flatten().any(|child| {
+                    matches!(child, Node::Image(_)) && child.position().is_some_and(|p| {
+                        p.start.offset == range.start && p.end.offset == range.end
+                    })
+                });
+                if crate::images::is_image_tag(part) || image {
+                    page.blocks.push((range, Shape::Other));
+                    continue;
+                }
+                let mut tree = parse(part);
+                shift(&mut tree, range.start, part.len(), 0);
+                let mut fragment = Self::read_tree(source, &tree, None);
+                for (_, shape) in &mut fragment.blocks {
+                    offset_shape(shape, page.leaves.len());
+                }
+                page.leaves.extend(fragment.leaves);
+                page.blocks.extend(fragment.blocks);
                 continue;
             }
             // A list or quote holding something with no line of its own
@@ -572,7 +595,7 @@ impl Page {
                     }
                     _ => Shape::Other,
                 },
-                Node::Code(code) if code.lang.as_deref() != Some("mermaid") => match code_leaf(source, code) {
+                Node::Code(code) if !code.lang.as_deref().is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid")) => match code_leaf(source, code) {
                     Some(leaf) => {
                         page.leaves.push(leaf);
                         Shape::Code(page.leaves.len() - 1)
@@ -690,9 +713,7 @@ fn code_content(source: &str, range: Range<usize>, value: &str, lead: &str) -> O
 /// Definitions and raw HTML can carry context across blank lines, so those
 /// documents use the complete parser while keeping virtualized layout.
 pub(crate) fn parse(source: &str) -> Node {
-    let mut options = markdown::ParseOptions::gfm();
-    options.constructs.math_flow = true;
-    options.constructs.math_text = true;
+    let options = crate::parse_options();
     if source.lines().any(|line| {
         let t = line.trim_start();
         t.contains("]:") || t.starts_with('<')
@@ -1136,7 +1157,7 @@ mod tests {
         let texts: Vec<_> = page.leaves.iter().map(|l| l.flow.text.as_str()).collect();
         assert_eq!(
             texts,
-            ["A quote with a list:", "item one", "item two", "A list item with code:", "cargo run\ncargo test", "A list item with a quote:", "quoted inside the item", "And more text."]
+            ["A quote with a list:", "item one", "item two", "A list item with code:", "cargo run\ncargo test", "A list item with a quote:", "quoted inside\nthe item", "And more text."]
         );
         let Shape::List(rows) = &page.blocks[0].1 else { panic!("{:?}", page.blocks[0].1) };
         assert!(matches!(rows[0].marker, Marker::Nothing) && rows[0].quote == Some((0, false)));
@@ -1148,6 +1169,8 @@ mod tests {
         assert!(matches!(&code.kind, Kind::Code { lead, .. } if lead == "  "));
         let at = code.flow.text.find('\n').unwrap();
         assert_eq!(&source[code.flow.delete_after(at).unwrap()], "\n  ");
+        let quote = &page.leaves[6].flow;
+        assert_eq!(&source[quote.delete_after("quoted inside".len()).unwrap()], "\n  > ");
         // A quote in an item, and a later paragraph of it.
         assert!(matches!(&page.leaves[6].kind, Kind::Quote { lead } if lead == "  > "));
         assert!(matches!(&page.leaves[7].kind, Kind::Quote { lead } if lead == "  "));
@@ -1185,9 +1208,7 @@ mod tests {
             ("nested quotes", "> - one\n>\n>   ```sh\n>   run\n>\n>   more\n>   ```\n\nAfter.\n"),
             ("math and inline HTML", "A <b>word</b> and $x^2$.\n\n$$\nx+y\n\nz\n$$\n\nAfter.\n"),
         ];
-        let mut options = markdown::ParseOptions::gfm();
-        options.constructs.math_flow = true;
-        options.constructs.math_text = true;
+        let options = crate::parse_options();
         let mut failed = Vec::new();
         for (name, source) in cases {
             let whole = markdown::to_mdast(source, &options).unwrap();
@@ -1207,9 +1228,7 @@ mod tests {
             "~~~text\ncode\n\nmore\n~~~", "```unclosed\ncode", "$$\nx^2\n\ny\n$$",
             "---", "-", "1.", "- item\n\n  continuation", "> - item\n>   more",
         ];
-        let mut options = markdown::ParseOptions::gfm();
-        options.constructs.math_flow = true;
-        options.constructs.math_text = true;
+        let options = crate::parse_options();
         for first in fragments {
             for second in fragments {
                 let source = format!("{first}\n\n{second}\n\nEnd.\n");
@@ -1223,9 +1242,7 @@ mod tests {
     #[test]
     fn parsing_in_parts_reads_as_the_whole() {
         let source = "# Title\n\nA [ref link][gfm] and a note.[^1]\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n$$\nx^2\n\ny\n$$\n\n- one\n\n- two\n  more of two\n\n  ```sh\n  run\n  ```\n- three\n\n1. first\n2. second\n\n> quote\n>\n> more\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<div>\nhtml\n</div>\n\n    indented code\n\n    more of it\n\nSetext\n------\n\n[gfm]: https://github.github.com/gfm/\n\n[^1]: The note,\n    on two lines.\n\nEnd.\n";
-        let mut options = markdown::ParseOptions::gfm();
-        options.constructs.math_flow = true;
-        options.constructs.math_text = true;
+        let options = crate::parse_options();
         let whole = markdown::to_mdast(source, &options).unwrap();
         let parts = parse(source);
         let shape = |tree: &Node| -> Vec<(String, usize, usize)> {

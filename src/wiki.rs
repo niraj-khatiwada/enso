@@ -790,7 +790,7 @@ impl MarkdownPlugin for WikiBlocks {
         let editor = self.editor;
         let base = self.base.clone();
         crate::rich::decorate_mapped(
-            TextView::markdown(
+            gpui_markdown::view(
                 ("wiki-block", node.source_range().map_or(0, |r| r.start)),
                 block.text.clone(),
             ),
@@ -799,8 +799,6 @@ impl MarkdownPlugin for WikiBlocks {
             base.clone(),
             block.map.clone(),
         )
-        .w_full()
-        .selectable(true)
         .map(|view| typography::style(view, cx))
         .image_source(move |uri| {
             let s = uri.to_string();

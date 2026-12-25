@@ -92,7 +92,7 @@ pub fn headings(source: &str) -> Vec<Heading> {
 /// Markdown as read: the words of its paragraphs, lists and tables (cells
 /// joined by " · "), leaving out code, diagrams and HTML.
 pub fn plain_text(markdown: &str) -> String {
-    use markdown::mdast::Node;
+    use ::markdown::mdast::Node;
     fn words(node: &Node, out: &mut String) {
         match node {
             Node::Text(t) => out.push_str(&t.value.replace('\n', " ")),
@@ -116,10 +116,8 @@ pub fn plain_text(markdown: &str) -> String {
             }
         }
     }
-    let mut options = markdown::ParseOptions::gfm();
-    options.constructs.math_flow = true;
-    options.constructs.math_text = true;
-    let Ok(tree) = markdown::to_mdast(markdown, &options) else { return String::new() };
+    let options = gpui_markdown::parse_options();
+    let Ok(tree) = ::markdown::to_mdast(markdown, &options) else { return String::new() };
     let mut out = String::new();
     words(&tree, &mut out);
     let text = out.split_whitespace().collect::<Vec<_>>().join(" ");

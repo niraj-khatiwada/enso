@@ -271,7 +271,8 @@ impl ParsedDocument {
             return div().children(self.blocks.iter().enumerate().map(move |(ix, node)| {
                 let is_last = ix + 1 == blocks_len;
                 let (is_first, prev) = flow_position(&self.blocks, ix);
-                node.render_block(
+                let preserve = node_cx.markdown_extensions.preserve_line_breaks;
+                let block = node.render_block(
                     NodeRenderOptions {
                         ix,
                         is_last,
@@ -282,7 +283,29 @@ impl ParsedDocument {
                     node_cx,
                     window,
                     cx,
-                )
+                );
+                // Only gaps between parsed blocks count. A fenced code block,
+                // for example, already lays out its own internal empty rows.
+                if !preserve || matches!(node, BlockNode::Definition { .. }) {
+                    return block;
+                }
+                let Some(span) = node.span() else { return block };
+                let from = match ix.checked_sub(1) {
+                    None => 0,
+                    Some(i) => match self.blocks[i].span() {
+                        Some(prev) => prev.end,
+                        None => return block,
+                    },
+                };
+                let rows = self.source.get(from..span.start).map_or(0, |gap| {
+                    gap.bytes().filter(|b| *b == b'\n').count().saturating_sub(usize::from(ix > 0))
+                });
+                if rows == 0 {
+                    return block;
+                }
+                let height = window.text_style().line_height
+                    .to_pixels(node_cx.body_font_size.into(), window.rem_size());
+                div().pt(window.pixel_snap(height) * rows as f32).child(block).into_any_element()
             }));
         };
 

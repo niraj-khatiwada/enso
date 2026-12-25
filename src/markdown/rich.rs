@@ -1,5 +1,5 @@
 //! Native controls for Markdown objects. Edits are committed as one source edit.
-use super::*;
+use crate::*;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::text::{
@@ -104,11 +104,7 @@ fn attributes(tag: &str) -> HashMap<String, String> {
 }
 pub(crate) fn html_picture(source: &str) -> Option<Picture> {
     let source = source.trim();
-    if !source.to_ascii_lowercase().starts_with("<img ") || !source.ends_with('>') {
-        return None;
-    }
-    // A single image only; never consume surrounding HTML.
-    if source[..source.len() - 1].contains('>') {
+    if !gpui_markdown::images::is_image_tag(source) {
         return None;
     }
     let mut attrs = attributes(source);
@@ -122,6 +118,10 @@ pub(crate) fn html_picture(source: &str) -> Option<Picture> {
         alignment,
     })
 }
+/// Ranges are local to this HTML node until rendering maps them back
+/// to the note, including section offsets and any wiki-link rewrites.
+struct PictureStack(Vec<(Range<usize>, Picture)>);
+
 fn picture_node(node: &Node, source: &str) -> Option<Picture> {
     match node {
         Node::Image(image) => Some(Picture {
@@ -209,12 +209,14 @@ pub(crate) fn decorate_mapped(
     let task_owner = owner.clone();
     let task_base = base.clone();
     let diagram_owner = owner.clone();
+    let diagram_mapping = mapping.clone();
     let wiki = crate::wiki::WikiBlocks { owner: owner.clone(), editor: editor_id, base: base.clone(), mapping: mapping.clone() };
     let footer_owner = owner.clone();
     let image_mapping = mapping.clone();
     let task_mapping = mapping.clone();
     let callouts = crate::callout::Plugin { owner: owner.clone(), editor: editor_id, base: base.clone(), mapping: mapping.clone() };
-    view.plugin(inline).plugin(wiki).plugin(callouts).plugin(crate::math::InlineMath)
+    view.markdown_extensions(super::source_layout())
+        .plugin(inline).plugin(wiki).plugin(callouts).plugin(crate::math::InlineMath)
         .markdown_block_parser(|node, context| {
             let source = context.node_source(node)?;
             if matches!(node, Node::Html(_)) && source.trim() == "<!--enso-backlinks-->" {
@@ -240,6 +242,17 @@ pub(crate) fn decorate_mapped(
                         .markdown(source.to_owned()),
                 );
             }
+            if matches!(node, Node::Html(_))
+                && let Some(lines) = gpui_markdown::images::stack(source)
+            {
+                let rows = lines.into_iter().map(|r| {
+                    let picture = html_picture(&source[r.clone()])?;
+                    Some((r, picture))
+                }).collect::<Option<Vec<_>>>()?;
+                let label = rows.iter().map(|(_, p)| p.alt.as_str()).collect::<Vec<_>>().join("\n");
+                return Some(MarkdownNode::new("enso-image", PictureStack(rows))
+                    .text(label).markdown(source.to_owned()));
+            }
             let picture = picture_node(node, source)?;
             Some(
                 MarkdownNode::new("enso-image", picture.clone())
@@ -256,7 +269,8 @@ pub(crate) fn decorate_mapped(
         })
         .markdown_block_renderer("enso-mermaid", move |node, _, cx| {
             let block = node.data::<MermaidBlock>().unwrap();
-            render_mermaid(&block.source, diagram_owner.clone(), None, cx)
+            let range = node.source_range().and_then(|r| diagram_mapping.range(r));
+            mermaid_view(&block.source, node.as_markdown(), diagram_owner.clone(), editor_id, range, None, cx)
         })
         .markdown_block_renderer("enso-image", move |node, window, cx| {
             render_picture(
@@ -317,9 +331,7 @@ pub(crate) fn decorate_mapped(
                 for (j, (source, start)) in item.children.iter().enumerate() {
                     {
                         body = body.child(decorate_mapped(
-                            TextView::markdown(("task-body", i * 1000 + j), source.clone())
-                                .w_full()
-                                .selectable(true),
+                            gpui_markdown::view(("task-body", i * 1000 + j), source.clone()),
                             task_owner.clone(),
                             editor_id,
                             task_base.clone(),
@@ -378,7 +390,7 @@ pub(crate) fn image_toolbar_frame(theme: &gpui_kit::component::Theme) -> Div {
     h_flex()
         .absolute()
         .top(px(6.))
-        .right(px(6.))
+        .right(px(EDGE_WIDTH + 2.))
         .gap(px(2.))
         .p(px(2.))
         .toolbar_surface(theme)
@@ -490,10 +502,11 @@ pub(crate) fn image_tools(
     (toolbar, full)
 }
 
-/// An image's resize handle on its `left` (or right) edge, centred on it:
-/// a grab area with a dark bar in it. Every image's handles are this one.
+const EDGE_WIDTH: f32 = 14.;
+
+/// The entire edge receives pointer events. Only the center grip is painted.
 pub(crate) fn resize_handle<E: Styled + ParentElement + InteractiveElement>(element: E, left: bool) -> E {
-    let element = element.absolute().top(relative(0.5)).mt(px(-24.)).w(px(14.)).h(px(48.));
+    let element = element.absolute().top_0().bottom_0().w(px(EDGE_WIDTH)).max_w(relative(0.5));
     let element = if left { element.left(px(0.)) } else { element.right(px(0.)) };
     element
         .flex()
@@ -504,6 +517,7 @@ pub(crate) fn resize_handle<E: Styled + ParentElement + InteractiveElement>(elem
             div()
                 .w(px(4.))
                 .h(px(32.))
+                .max_h_full()
                 .rounded_full()
                 .bg(black().opacity(0.45))
                 .border_1()
@@ -514,25 +528,47 @@ pub(crate) fn resize_handle<E: Styled + ParentElement + InteractiveElement>(elem
 /// What a diagram's Edit button does (Live Preview: its Markdown, to edit).
 pub(crate) type DiagramEdit = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// A diagram as the reader draws it, with an Edit button on its toolbar.
-pub(crate) fn mermaid_view(source: &str, owner: WeakEntity<Enso>, edit: DiagramEdit, cx: &mut App) -> AnyElement {
-    render_mermaid(source, owner, Some(edit), cx)
+/// A diagram's size lives in the opening fence's info string. The Mermaid
+/// body stays unchanged for rendering, copying and exporting.
+fn diagram_width(header: &str) -> Option<(Range<usize>, f32)> {
+    header.match_indices("width=").find_map(|(start, _)| {
+        if !header[..start].ends_with(char::is_whitespace) { return None; }
+        let token = header[start..].split_whitespace().next()?;
+        let value = token.strip_prefix("width=")?.strip_suffix('%')?.parse::<f32>().ok()?;
+        (value > 0. && value <= 100.).then_some((start..start + token.len(), value))
+    })
 }
 
-/// A diagram beside its Markdown as it's edited: the same panel, filling
-/// the height it's given, with no margin of its own.
+fn resized_header(header: &str, percent: f32) -> String {
+    let mut updated = header.to_owned();
+    let token = format!("width={percent:.1}%");
+    if let Some((range, _)) = diagram_width(header) {
+        updated.replace_range(range, &token);
+    } else {
+        updated.insert_str(header.trim_end().len(), &format!(" {token}"));
+    }
+    updated
+}
+
+pub(crate) fn mermaid_view(
+    source: &str, markdown: &str, owner: WeakEntity<Enso>, editor_id: EntityId,
+    range: Option<Range<usize>>, edit: Option<DiagramEdit>, cx: &mut App,
+) -> AnyElement {
+    let header = markdown.lines().next().unwrap_or_default();
+    let range = range.filter(|r| r.len() >= header.len()).map(|r| r.start..r.start + header.len());
+    let frame = MediaFrame { editor_id, range, expected: header.to_owned(), kind: MediaKind::Diagram };
+    render_mermaid_in(source, owner, edit, Some(frame), cx)
+}
+
+/// The preview beside raw diagram code fills its pane and has no resize controls.
 pub(crate) fn mermaid_preview(source: &str, owner: WeakEntity<Enso>, cx: &mut App) -> AnyElement {
-    div().size_full().child(render_mermaid_in(source, owner, None, true, cx)).into_any_element()
+    div().size_full().child(render_mermaid_in(source, owner, None, None, cx)).into_any_element()
 }
 
-/// A diagram on a soft panel the width of the text, centred; wide ones scale
-/// down to fit. A diagram with a mistake shows the mistake and its source.
-fn render_mermaid(source: &str, owner: WeakEntity<Enso>, edit: Option<DiagramEdit>, cx: &mut App) -> AnyElement {
-    render_mermaid_in(source, owner, edit, false, cx)
-}
-
-/// `fill`: the panel fills its parent's height, without margins.
-fn render_mermaid_in(source: &str, owner: WeakEntity<Enso>, edit: Option<DiagramEdit>, fill: bool, cx: &mut App) -> AnyElement {
+fn render_mermaid_in(
+    source: &str, owner: WeakEntity<Enso>, edit: Option<DiagramEdit>, frame: Option<MediaFrame>, cx: &mut App,
+) -> AnyElement {
+    let fill = frame.is_none();
     let theme = cx.theme().clone();
     let dark = theme.mode.is_dark();
     match crate::diagram::render(source, dark) {
@@ -544,9 +580,13 @@ fn render_mermaid_in(source: &str, owner: WeakEntity<Enso>, edit: Option<Diagram
                 height: drawn.height,
             };
             let opener = owner.clone();
-            div()
+            let scale = frame.as_ref().and_then(|frame| {
+                frame.preview(cx).or_else(|| diagram_width(&frame.expected).map(|(_, pct)| pct))
+            }).unwrap_or(100.) / 100.;
+            let panel = div()
                 .relative()
                 .group("enso-diagram")
+                .debug_selector(|| "diagram-frame".into())
                 // Double-click to see it full size, as the toolbar's button does.
                 .on_mouse_down(MouseButton::Left, move |event, w, cx| {
                     if event.click_count == 2 {
@@ -555,9 +595,9 @@ fn render_mermaid_in(source: &str, owner: WeakEntity<Enso>, edit: Option<Diagram
                         let _ = opener.update(cx, |app, cx| app.open_lightbox(full, w, cx));
                     }
                 })
-                .child(diagram_toolbar(source, &drawn, owner, edit, &theme))
-                .w_full()
-                .map(|panel| if fill { panel.h_full().items_center() } else { panel.my_1() })
+                .child(diagram_toolbar(source, &drawn, owner.clone(), edit, &theme))
+                .w(relative(scale))
+                .when(fill, |panel| panel.h_full().items_center())
                 .p_4()
                 .rounded(px(10.))
                 .bg(rgb(u32::from_be_bytes([0, r, g, b])))
@@ -566,18 +606,22 @@ fn render_mermaid_in(source: &str, owner: WeakEntity<Enso>, edit: Option<Diagram
                 .flex()
                 .justify_center()
                 .child(
-                    img(diagram_image(&drawn.svg))
-                        .w(px(drawn.width))
-                        .h(px(drawn.height))
+                    div()
+                        .relative()
+                        .w(px(drawn.width * scale))
                         .max_w_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-                .into_any_element()
+                        .aspect_ratio(drawn.width / drawn.height)
+                        .child(img(diagram_image(&drawn.svg)).absolute().inset_0().size_full().object_fit(ObjectFit::Contain)),
+                );
+            match frame {
+                Some(frame) => frame.wrap(panel, owner, cx),
+                None => panel.into_any_element(),
+            }
         }
         Err(problem) => v_flex()
             .relative()
             .w_full()
-            .map(|panel| if fill { panel.h_full() } else { panel.my_1() })
+            .when(fill, |panel| panel.h_full())
             .p_3()
             .gap_2()
             .rounded(px(10.))
@@ -639,7 +683,7 @@ fn diagram_toolbar(
     h_flex()
         .absolute()
         .top(px(6.))
-        .right(px(6.))
+        .right(px(EDGE_WIDTH + 2.))
         .gap(px(2.))
         .p(px(2.))
         .toolbar_surface(theme)
@@ -858,13 +902,85 @@ struct ResizeState {
     preview: Option<(EntityId, Range<usize>, f32)>,
 }
 impl Global for ResizeState {}
-pub struct ImageResize {
+#[derive(Clone)]
+enum MediaKind {
+    Image(Picture),
+    Diagram,
+}
+
+struct MediaFrame {
+    editor_id: EntityId,
+    range: Option<Range<usize>>,
+    expected: String,
+    kind: MediaKind,
+}
+
+impl MediaFrame {
+    fn preview(&self, cx: &App) -> Option<f32> {
+        cx.try_global::<ResizeState>()?.preview.as_ref()
+            .filter(|(id, r, _)| *id == self.editor_id && Some(r) == self.range.as_ref())
+            .map(|(_, _, pct)| *pct)
+    }
+
+    /// Measure the available width and attach the same two edges to every block.
+    fn wrap(self, mut panel: Div, owner: WeakEntity<Enso>, cx: &App) -> AnyElement {
+        let (name, group, alignment) = match &self.kind {
+            MediaKind::Image(picture) => ("image", "enso-image", picture.alignment),
+            MediaKind::Diagram => ("diagram", "enso-diagram", Alignment::Center),
+        };
+        let start = self.range.as_ref().map_or(0, |r| r.start);
+        let outer = Arc::new(std::sync::Mutex::new(Bounds::default()));
+        let inner = Arc::new(std::sync::Mutex::new(Bounds::default()));
+        let preview = self.preview(cx).is_some();
+        if self.range.is_some() && owner.upgrade().is_some_and(|app| !app.read(cx).is_locked(self.editor_id)) {
+            let frame = std::rc::Rc::new(self);
+            panel = panel.child(geometry(inner.clone()));
+            for left in [true, false] {
+                let side = if left { "left" } else { "right" };
+                let owner = owner.clone();
+                let frame = frame.clone();
+                let outer = outer.clone();
+                let inner = inner.clone();
+                let handle = resize_handle(div().id(side), left)
+                    .debug_selector(move || format!("{name}-handle-{side}"))
+                    .opacity(if preview { 1. } else { 0. })
+                    .group_hover(group, |d| d.opacity(1.))
+                    .on_mouse_down(MouseButton::Left, move |event, w, cx| {
+                        cx.stop_propagation();
+                        let width = inner.lock().unwrap().size.width;
+                        let available = outer.lock().unwrap().size.width;
+                        let _ = owner.update(cx, |app, cx| {
+                            app.start_media_resize(&frame, width, available, left, event.position.x, w, cx);
+                        });
+                    });
+                panel = panel.child(handle);
+            }
+        }
+        div()
+            .id(("editable-media", start))
+            .debug_selector(move || format!("{name}-available"))
+            .relative()
+            .w_full()
+            .flex()
+            .map(|container| match alignment {
+                Alignment::Left => container.justify_start(),
+                Alignment::Center => container.justify_center(),
+                Alignment::Right => container.justify_end(),
+            })
+            .child(geometry(outer))
+            .child(panel)
+            .into_any_element()
+    }
+}
+
+pub struct MediaResize {
     target: Target,
-    picture: Picture,
-    bounds: Bounds<Pixels>,
+    kind: MediaKind,
+    width: Pixels,
     available: Pixels,
     left: bool,
-    percent: f32,
+    origin: Pixels,
+    percent: Option<f32>,
 }
 fn geometry(slot: std::sync::Arc<std::sync::Mutex<Bounds<Pixels>>>) -> impl IntoElement {
     canvas(
@@ -885,7 +1001,37 @@ fn render_picture(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let picture = node.data::<Picture>().unwrap().clone();
+    if let Some(stack) = node.data::<PictureStack>() {
+        let mut column = v_flex().w_full();
+        for (line, picture) in &stack.0 {
+            let range = node.source_range().and_then(|block| {
+                mapping.range(block.start + line.start..block.start + line.end)
+            });
+            column = column.child(picture_frame(
+                picture, &node.as_markdown()[line.clone()], range,
+                owner.clone(), editor_id, base.clone(), window, cx,
+            ));
+        }
+        return column.into_any_element();
+    }
+    picture_frame(
+        node.data::<Picture>().unwrap(), node.as_markdown(),
+        node.source_range().and_then(|r| mapping.range(r)),
+        owner, editor_id, base, window, cx,
+    )
+}
+
+fn picture_frame(
+    picture: &Picture,
+    expected: &str,
+    range: Option<Range<usize>>,
+    owner: WeakEntity<Enso>,
+    editor_id: EntityId,
+    base: Option<PathBuf>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let expected = expected.to_owned();
     // A locked note's images can be viewed, copied and saved, not changed.
     let locked = owner.upgrade().is_some_and(|app| app.read(cx).is_locked(editor_id));
     let source = if !picture.src.contains(':') {
@@ -909,17 +1055,13 @@ fn render_picture(
         .filter(|s| s.height.0 > 0)
         .map(|s| s.width.0 as f32 / s.height.0 as f32)
         .unwrap_or(1.);
-    let range = node
-        .source_range()
-        .and_then(|r| mapping.range(r));
-    let expected = node.as_markdown().to_owned();
-    let preview = cx
-        .try_global::<ResizeState>()
-        .and_then(|s| s.preview.as_ref())
-        .filter(|(id, r, _)| *id == editor_id && Some(r) == range.as_ref())
-        .map(|(_, _, pct)| *pct);
-    let outer = Arc::new(std::sync::Mutex::new(Bounds::default()));
-    let inner = Arc::new(std::sync::Mutex::new(Bounds::default()));
+    let frame = MediaFrame {
+        editor_id, range: range.clone(), expected: expected.clone(), kind: MediaKind::Image(picture.clone()),
+    };
+    let preview = frame.preview(cx);
+    let content = img(source).absolute().inset_0().size_full();
+    #[cfg(all(test, feature = "ui-tests"))]
+    let content = content.debug_selector(|| format!("image-content-{}", picture.alt));
     let mut image = div()
         .relative()
         .group("enso-image")
@@ -940,61 +1082,13 @@ fn render_picture(
         // Percent widths on GPUI's Img otherwise retain the original pixel
         // height. The aspect-ratio container owns both dimensions; the image
         // fills it without contributing an intrinsic-height layout box.
-        .child(img(source).absolute().inset_0().size_full())
-        .child(geometry(inner.clone()));
+        .child(content);
     let picked = cx.try_global::<PickedBlock>().and_then(|p| p.0.clone()).is_some_and(|(id, block)| {
         id == editor_id && range.as_ref().is_some_and(|r| block.start <= r.start && r.end <= block.end)
     });
     if picked {
         let ring = cx.theme().ring;
         image = image.child(div().absolute().inset_0().rounded_sm().border_2().border_color(ring));
-    }
-    for left in [true, false].into_iter().filter(|_| !locked) {
-        let owner = owner.clone();
-        let range = range.clone();
-        let expected = expected.clone();
-        let picture = picture.clone();
-        let outer = outer.clone();
-        let inner = inner.clone();
-        image = image.child(
-            div()
-                .id(if left {
-                    "resize-image-left"
-                } else {
-                    "resize-image-right"
-                })
-                .debug_selector(move || {
-                    if left {
-                        "image-handle-left".into()
-                    } else {
-                        "image-handle-right".into()
-                    }
-                })
-                .map(|d| resize_handle(d, left))
-                .opacity(if preview.is_some() { 1. } else { 0. })
-                .group_hover("enso-image", |d| d.opacity(1.))
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                    cx.stop_propagation();
-                    if let Some(range) = range.clone() {
-                        let bounds = *inner.lock().unwrap();
-                        let available = outer.lock().unwrap().size.width;
-                        let _ = owner.update(cx, |app, cx| {
-                            app.start_image_resize(
-                                editor_id,
-                                range,
-                                expected.clone(),
-                                picture.clone(),
-                                bounds,
-                                available,
-                                left,
-                                w,
-                                cx,
-                            )
-                        });
-                    }
-                }),
-        );
     }
     let theme = cx.theme().clone();
     let mut toolbar = image_toolbar_frame(&theme)
@@ -1062,9 +1156,7 @@ fn render_picture(
         }) as DiagramEdit
     });
     let (toolbar, full) = image_tools(toolbar, &picture.src, base.as_deref(), owner.clone(), &theme, !locked, edit);
-    let alignment = node.data::<Picture>().unwrap().alignment;
-    div()
-        .id(("editable-image", node.source_range().map_or(0, |r| r.start)))
+    let image = image.child(toolbar)
         // Double-click to see it full size.
         .on_mouse_down(MouseButton::Left, move |event, w, cx| {
             if event.click_count == 2 {
@@ -1073,19 +1165,8 @@ fn render_picture(
                     let _ = opener.update(cx, |app, cx| app.open_lightbox(full, w, cx));
                 }
             }
-        })
-        .debug_selector(|| "image-available".into())
-        .relative()
-        .w_full()
-        .flex()
-        .map(|container| match alignment {
-            Alignment::Left => container.justify_start(),
-            Alignment::Center => container.justify_center(),
-            Alignment::Right => container.justify_end(),
-        })
-        .child(geometry(outer))
-        .child(image.child(toolbar))
-        .into_any_element()
+        });
+    frame.wrap(image, owner, cx)
 }
 impl Enso {
     fn align_picture(
@@ -1115,57 +1196,37 @@ impl Enso {
         });
         cx.notify();
     }
-    fn start_image_resize(
+    fn start_media_resize(
         &mut self,
-        id: EntityId,
-        range: Range<usize>,
-        expected: String,
-        picture: Picture,
-        bounds: Bounds<Pixels>,
+        frame: &MediaFrame,
+        width: Pixels,
         available: Pixels,
         left: bool,
+        origin: Pixels,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if available <= px(0.) || self.is_locked(id) {
-            return;
-        }
-        let Some(target) = self.rich_target(id, range, w, cx) else {
-            return;
-        };
-        if target.expected != expected {
-            return;
-        }
-        let percent = (f32::from(bounds.size.width) / f32::from(available) * 100.).clamp(5., 100.);
-        cx.set_global(ResizeState {
-            preview: Some((id, target.range.clone(), percent)),
+        let Some(range) = frame.range.clone() else { return };
+        if width <= px(0.) || available <= px(0.) || self.is_locked(frame.editor_id) { return; }
+        let Some(target) = self.rich_target(frame.editor_id, range, w, cx) else { return };
+        if target.expected != frame.expected { return; }
+        self.media_resize = Some(MediaResize {
+            target, kind: frame.kind.clone(), width, available, left, origin, percent: None,
         });
-        self.image_resize = Some(ImageResize {
-            target,
-            picture,
-            bounds,
-            available,
-            left,
-            percent,
-        });
-        cx.notify();
     }
-    pub fn move_image_resize(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(session) = &mut self.image_resize else {
-            return;
-        };
-        let width = if session.left {
-            session.bounds.right() - event.position.x
-        } else {
-            event.position.x - session.bounds.left()
-        };
-        session.percent = (f32::from(width) / f32::from(session.available) * 100.).clamp(5., 100.);
+    pub fn move_media_resize(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.media_resize else { return };
+        let delta = event.position.x - session.origin;
+        if session.percent.is_none() && delta.abs() < px(2.) { return; }
+        // A centered panel moves both edges. Preserve the grab offset so
+        // starting a drag inside the edge doesn't make the content jump.
+        let centered = matches!(session.kind, MediaKind::Diagram | MediaKind::Image(Picture { alignment: Alignment::Center, .. }));
+        let delta = if centered { delta * 2. } else { delta };
+        let width = session.width + if session.left { -delta } else { delta };
+        let percent = (f32::from(width) / f32::from(session.available) * 100.).clamp(5., 100.);
+        session.percent = Some(percent);
         cx.set_global(ResizeState {
-            preview: Some((
-                session.target.editor.entity_id(),
-                session.target.range.clone(),
-                session.percent,
-            )),
+            preview: Some((session.target.editor.entity_id(), session.target.range.clone(), percent)),
         });
         if let Some(doc) = self
             .documents
@@ -1184,13 +1245,26 @@ impl Enso {
         }
         cx.notify();
     }
-    pub fn finish_image_resize(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut session) = self.image_resize.take() else {
+    pub fn finish_media_resize(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut session) = self.media_resize.take() else {
             return;
         };
         cx.set_global(ResizeState { preview: None });
-        session.picture.width = format!("{:.1}%", session.percent);
-        session.picture.height.clear();
+        let Some(percent) = session.percent else { return };
+        cx.notify();
+        if self.is_locked(session.target.editor.entity_id())
+            || (session.available * (percent / 100.) - session.width).abs() < px(0.5)
+        {
+            return;
+        }
+        let replacement = match &mut session.kind {
+            MediaKind::Image(picture) => {
+                picture.width = format!("{percent:.1}%");
+                picture.height.clear();
+                picture.html()
+            }
+            MediaKind::Diagram => resized_header(&session.target.expected, percent),
+        };
         if session
             .target
             .editor
@@ -1200,18 +1274,23 @@ impl Enso {
             == Some(session.target.expected.as_str())
         {
             let editor = session.target.editor.clone();
+            // Separate each completed drag from typing and earlier drags.
+            if let Some(live) = self.documents.iter().find(|doc| doc.editor == editor).and_then(|doc| doc.live.as_ref()) {
+                live.update(cx, |live, cx| live.commit_tx(cx));
+            }
             editor.update(cx, |e, cx| {
+                e.begin_undo_group(None);
                 e.set_selected_range(session.target.range, cx);
-                e.replace(session.picture.html(), w, cx);
+                e.replace(replacement, w, cx);
+                e.commit_undo_group();
             });
-            // The editor's caret moved to the image to write it; the page
+            // The editor's caret moved to the block to write it; the page
             // beside it (Split) stays where it is.
             let cursor = editor.read(cx).cursor();
             if let Some(doc) = self.documents.iter_mut().find(|d| d.editor.entity_id() == editor.entity_id()) {
                 doc.last_reader_cursor = Some(cursor);
             }
         }
-        cx.notify();
     }
 }
 
@@ -1518,7 +1597,7 @@ fn table_source(rows: &[Vec<String>], aligns: &[String]) -> String {
     lines.join("\n")
 }
 impl Enso {
-    pub(super) fn open_highlight(
+    pub(crate) fn open_highlight(
         &mut self,
         editor: Entity<EditorState>,
         slash: bool,
@@ -1671,7 +1750,7 @@ impl Enso {
             cx.notify();
         }
     }
-    pub(super) fn save_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn save_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.controls.as_mut() else {
             return;
         };
@@ -2235,11 +2314,10 @@ mod tests {
 
 #[cfg(all(test, feature = "ui-tests"))]
 mod ui_tests {
-    use super::{Controls, Picture};
+    use super::{Controls, MediaKind, Picture};
     use crate::{Enso, Mode, bind_view_keys};
     use gpui_kit::{
-        AppContext, Bounds, Focusable, MouseMoveEvent, TestAppContext, WindowOptions, point, px,
-        size,
+        AppContext, Focusable, MouseMoveEvent, TestAppContext, WindowOptions, point, px,
     };
     fn setup(
         cx: &mut TestAppContext,
@@ -2501,10 +2579,159 @@ mod ui_tests {
     }
 
     #[gpui_kit::test]
+    fn consecutive_html_images_keep_both_layout_boxes(cx: &mut TestAppContext) {
+        cx.update(crate::live::init);
+        let dir = std::env::temp_dir().join(format!("enso-image-stack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tag = |alt: &str, height| {
+            let path = dir.join(format!("{alt}.png"));
+            image::RgbImage::new(600, height).save(&path).unwrap();
+            format!(r#"<img src="{}" alt="{alt}" width="100%" />"#, path.display())
+        };
+        let first = tag("first", 120);
+        let second = tag("second", 180);
+        let mut gaps = [px(0.); 2];
+        for (separator, large) in [false, true].into_iter()
+            .flat_map(|large| ["\n", "\n\n", "\n\n\n"].map(|separator| (separator, large)))
+        {
+            let source = format!("{first}{separator}{second}");
+            let (handle, view) = setup(cx, &source);
+            if large {
+                // Exercise the section renderer with a small fixture.
+                cx.update(|cx| view.update(cx, |app, cx| {
+                    let doc = &mut app.documents[0];
+                    doc.live = None;
+                    doc.large_reader = Some(cx.new(|_| crate::reader::LargeReader::new(
+                        std::sync::Arc::new(source.clone()), crate::reader::LargeReader::index(&source), None,
+                    )));
+                    cx.notify();
+                }));
+            }
+            for _ in 0..5 {
+                cx.update_window(handle, |_, w, cx| {
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                }).unwrap();
+                cx.run_until_parked();
+            }
+            let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+            let a = visual.debug_bounds("image-content-first").unwrap_or_else(|| panic!("first image missing for {separator:?}, large={large}"));
+            let b = visual.debug_bounds("image-content-second").expect("second image");
+            assert!(a.size.width > px(100.));
+            assert_eq!(a.size.width, b.size.width);
+            assert!((a.size.height - a.size.width * 0.2).abs() < px(2.), "{a:?}");
+            assert!((b.size.height - b.size.width * 0.3).abs() < px(2.), "{b:?}");
+            assert!(a.bottom() <= b.top(), "{a:?} overlaps {b:?}");
+            let gap = b.top() - a.bottom();
+            let previous = &mut gaps[usize::from(large)];
+            if separator.len() > 1 {
+                let height = cx.update(|cx| px(crate::typography::current(cx).size as f32 * 1.618));
+                assert!((gap - *previous - height).abs() < px(2.),
+                    "{separator:?}, large={large}, previous={previous:?}, gap={gap:?}, expected +{height:?}");
+            }
+            *previous = gap;
+            let text = |cx: &mut TestAppContext| {
+                cx.update(|cx| view.read(cx).documents[0].editor.read(cx).value().to_string())
+            };
+            assert_eq!(text(cx), source);
+            if !large && separator == "\n\n" {
+                let live = cx.update(|cx| view.read(cx).documents[0].live.clone().unwrap());
+                let at = first.len() + 1;
+                let blank = cx.update(|cx| live.read(cx).drawn_at_for_test(at).unwrap());
+                visual.simulate_click(blank.center(), Default::default());
+                cx.simulate_input(handle, "Caption");
+                cx.update_window(handle, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+                assert_eq!(text(cx), format!("{first}\nCaption\n{second}"));
+                let caption = cx.update(|cx| live.read(cx).drawn_at_for_test(at).unwrap());
+                assert!((caption.top() - blank.top()).abs() < px(2.));
+                cx.simulate_keystrokes(handle, "shift-home backspace");
+                assert_eq!(text(cx), source);
+            }
+            if !large && separator == "\n" {
+                visual.simulate_click(a.center(), gpui_kit::Modifiers::default());
+                cx.simulate_keystrokes(handle, "backspace");
+                assert_eq!(text(cx), second);
+                cx.simulate_keystrokes(handle, if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
+                assert_eq!(text(cx), source);
+            }
+            cx.update_window(handle, |_, w, _| w.remove_window()).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn media_edges_resize_from_top_and_bottom_and_ignore_clicks(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, VisualTestContext};
+        cx.update(crate::live::init);
+        let image = r#"<img src="test.png" alt="photo" width="33%" />"#;
+        let diagram = "```mermaid title=demo\nflowchart TD\n A --> B --> C\n```";
+        for (name, source, left, right) in [
+            ("image-frame", image, "image-handle-left", "image-handle-right"),
+            ("diagram-frame", diagram, "diagram-handle-left", "diagram-handle-right"),
+        ] {
+            let (handle, view) = setup(cx, source);
+            let editor = cx.update(|cx| view.read(cx).documents[0].editor.clone());
+            let text = |cx: &mut TestAppContext| cx.update(|cx| editor.read(cx).value().to_string());
+            let draw = |cx: &mut TestAppContext| {
+                for _ in 0..3 {
+                    cx.update_window(handle, |_, w, cx| {
+                        w.refresh();
+                        w.draw(cx).clear(cx);
+                    }).unwrap();
+                    cx.run_until_parked();
+                }
+            };
+            draw(cx);
+            let mut history = Vec::new();
+            for (side, top) in [("left", true), ("right", false), ("right", true), ("left", false)] {
+                let mut visual = VisualTestContext::from_window(handle, cx);
+                let frame = visual.debug_bounds(name).unwrap();
+                let edge = visual.debug_bounds(if side == "left" { left } else { right }).unwrap();
+                assert!((edge.top() - frame.top()).abs() <= px(1.) && (edge.bottom() - frame.bottom()).abs() <= px(1.),
+                    "{name}: {edge:?} vs {frame:?}");
+                let start = point(edge.center().x, if top { frame.top() + px(6.) } else { frame.bottom() - px(6.) });
+                let dest = point(start.x + if side == "left" { px(18.) } else { px(-18.) }, start.y);
+                let before = text(cx);
+                visual.simulate_mouse_move(start, None, Modifiers::default());
+                visual.simulate_click(start, Modifiers::default());
+                assert_eq!(text(cx), before);
+                visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+                visual.simulate_mouse_move(dest, Some(MouseButton::Left), Modifiers::default());
+                assert_eq!(text(cx), before);
+                visual.simulate_mouse_up(dest, MouseButton::Left, Modifiers::default());
+                draw(cx);
+                let after = text(cx);
+                assert_ne!(after, before, "{name} {side} top={top}");
+                history.push(before);
+                assert_eq!(after.matches("width=").count(), 1);
+                if name == "diagram-frame" {
+                    assert!(after.starts_with("```mermaid title=demo width="));
+                    assert_eq!(after.split_once('\n').unwrap().1, source.split_once('\n').unwrap().1);
+                }
+                let mut visual = VisualTestContext::from_window(handle, cx);
+                let resized = visual.debug_bounds(name).unwrap();
+                assert!(resized.size.width < frame.size.width, "{frame:?} -> {resized:?}");
+                assert!(resized.size.height < frame.size.height, "{frame:?} -> {resized:?}");
+                assert!(cx.update(|cx| view.read(cx).media_resize.is_none()));
+            }
+            for expected in history.into_iter().rev() {
+                cx.update_window(handle, |_, w, cx| editor.update(cx, |e, cx| e.undo_edit(w, cx))).unwrap();
+                assert_eq!(text(cx), expected);
+            }
+            cx.update(|cx| view.update(cx, |app, cx| app.set_locked(0, true, cx)));
+            draw(cx);
+            let mut visual = VisualTestContext::from_window(handle, cx);
+            assert!(visual.debug_bounds(left).is_none());
+            assert!(visual.debug_bounds(right).is_none());
+            cx.update_window(handle, |_, w, _| w.remove_window()).unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
     fn resized_image_layout_follows_its_aspect_ratio(cx: &mut TestAppContext) {
         let path =
             std::env::temp_dir().join(format!("enso-image-layout-{}.png", std::process::id()));
-        std::fs::write(&path, include_bytes!("../assets/logo-dark.png")).unwrap();
+        std::fs::write(&path, include_bytes!("../../assets/logo-dark.png")).unwrap();
         let source = format!(
             "Before\n\n<img src=\"{}\" alt=\"logo\" width=\"50%\" />\n\nAfter",
             path.display()
@@ -2541,7 +2768,7 @@ mod ui_tests {
             gpui_kit::MouseButton::Left,
             gpui_kit::Modifiers::default(),
         );
-        let destination = point(bounds.left() + bounds.size.width * 0.8, bounds.center().y);
+        let destination = point(handle_bounds.center().x - bounds.size.width * 0.2, bounds.center().y);
         visual.simulate_mouse_move(
             destination,
             Some(gpui_kit::MouseButton::Left),
@@ -2641,18 +2868,21 @@ mod ui_tests {
                     source,
                     "cancel preserves the image"
                 );
-                app.start_image_resize(
-                    editor.entity_id(),
-                    0..source.len(),
-                    source.into(),
-                    picture,
-                    Bounds::new(point(px(10.), px(10.)), size(px(200.), px(100.))),
+                app.start_media_resize(
+                    &super::MediaFrame {
+                        editor_id: editor.entity_id(),
+                        range: Some(0..source.len()),
+                        expected: source.into(),
+                        kind: MediaKind::Image(picture),
+                    },
+                    px(200.),
                     px(400.),
                     false,
+                    px(210.),
                     w,
                     cx,
                 );
-                app.move_image_resize(
+                app.move_media_resize(
                     &MouseMoveEvent {
                         position: point(px(310.), px(20.)),
                         ..Default::default()
@@ -2664,7 +2894,7 @@ mod ui_tests {
                     source,
                     "drag preview must not write source"
                 );
-                app.finish_image_resize(w, cx);
+                app.finish_media_resize(w, cx);
                 assert!(editor.read(cx).value().contains("width=\"75.0%\""));
                 editor.focus_handle(cx).focus(w, cx);
             })

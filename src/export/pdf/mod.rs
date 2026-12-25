@@ -144,10 +144,7 @@ fn page_size(settings: PdfLayout) -> (f32, f32) {
 /// The note laid out and cut into pages: each item with its offset from the
 /// top of the page's content area.
 fn typeset(source: &str, base: Option<&Path>, settings: PdfLayout) -> Result<Vec<Vec<(f32, Item)>>, String> {
-    let mut options = markdown::ParseOptions::gfm();
-    // Match the reader's block and inline math syntax.
-    options.constructs.math_flow = true;
-    options.constructs.math_text = true;
+    let options = gpui_markdown::parse_options();
     let tree = markdown::to_mdast(source, &options).map_err(|e| e.to_string())?;
     let fonts = fonts::Fonts::get(settings.font)?;
     let (width, height) = page_size(settings);
@@ -537,6 +534,14 @@ mod tests {
         let pages = typeset(&source, Some(&dir), LAYOUT).unwrap();
         let pictures = pages.iter().flatten().filter(|(_, i)| matches!(i, Item::Image { .. })).count();
         assert_eq!(pictures, 3, "two images and one diagram");
+        let stacked = "<img src=\"dot.png\" width=\"100%\" />\n<img src=\"dot.png\" width=\"50%\" />";
+        let pages = typeset(stacked, Some(&dir), LAYOUT).unwrap();
+        let widths: Vec<_> = pages.iter().flatten().filter_map(|(_, item)| match item {
+            Item::Image { width, .. } => Some(*width),
+            _ => None,
+        }).collect();
+        assert_eq!(widths.len(), 2);
+        assert_eq!(widths[0], widths[1] * 2.);
         let without = pdf_no_images(&source, &dir);
         assert!(without.len() < pdf.len());
         std::fs::remove_dir_all(dir).unwrap();

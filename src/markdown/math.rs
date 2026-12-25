@@ -162,7 +162,6 @@ pub fn block(equation: &Equation, cx: &App) -> AnyElement {
             div()
                 .debug_selector(|| "math-block".into())
                 .w_full()
-                .my_3()
                 .flex()
                 .justify_center()
                 .child(
@@ -176,7 +175,6 @@ pub fn block(equation: &Equation, cx: &App) -> AnyElement {
         }
         Err(error) => v_flex()
             .w_full()
-            .my_2()
             .gap_1()
             .text_sm()
             .child(

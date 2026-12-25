@@ -1045,7 +1045,11 @@ fn parse_paragraph(
             // re-aligns over the folded bytes on its own. Leading runs at a
             // line break — after `<br>` or a hard break — are dropped by
             // `normalize_inline_boundaries`, which sees the nodes whole.
-            text = collapse_white_space(&join_soft_breaks(&val.value));
+            text = if cx.markdown_extensions.preserve_line_breaks {
+                val.value.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                collapse_white_space(&join_soft_breaks(&val.value))
+            };
             paragraph.push(mapped_inline(source, text.clone(), node, cx))
         }
         Node::Emphasis(val) => {
