@@ -515,32 +515,29 @@ mod ui_tests {
             });
         });
         let open = |cx: &mut TestAppContext| {
-            cx.update(|cx| {
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            point(px(0.), px(0.)),
-                            size(px(1000.), px(720.)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    |window, cx| {
-                        cx.new(|cx| {
-                            let mut app = Enso::new(window, cx);
-                            app.add_document(
-                                None,
-                                "# Heading\n\nReading text.".into(),
-                                None,
-                                window,
-                                cx,
-                            );
-                            app
-                        })
-                    },
-                )
-                .unwrap()
-            })
+            crate::test_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1000.), px(720.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut app = Enso::new(window, cx);
+                        app.add_document(
+                            None,
+                            "# Heading\n\nReading text.".into(),
+                            None,
+                            window,
+                            cx,
+                        );
+                        app
+                    })
+                },
+            )
         };
         let (first, app) = open(cx);
         let (second, other) = open(cx);

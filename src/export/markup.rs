@@ -10,9 +10,7 @@ fn rewrite(source: &str, picture: bool, depth: usize) -> String {
     if depth > 24 {
         return source.into();
     }
-    let mut options = markdown::ParseOptions::gfm();
-    options.constructs.math_flow = true;
-    options.constructs.math_text = true;
+    let options = gpui_markdown::parse_options();
     let Ok(tree) = markdown::to_mdast(source, &options) else {
         return source.into();
     };

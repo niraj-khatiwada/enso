@@ -618,15 +618,12 @@ mod ui_tests {
             settings::init(cx);
             cx.update_global::<settings::Preferences, _>(|p, _| p.spell_check = true);
         });
-        let (handle, app) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.add_document(None, "x".repeat(super::MAX_FILE_BYTES), None, window, cx);
-                    app
-                })
+        let (handle, app) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(None, "x".repeat(super::MAX_FILE_BYTES), None, window, cx);
+                app
             })
-            .unwrap()
         });
         let (editor, checker) = cx.update(|cx| {
             let doc = &app.read(cx).documents[0];
@@ -681,16 +678,13 @@ mod ui_tests {
         });
         let source = "# Héllo\n\nA mispelled word.";
         let range = source.find("mispelled").unwrap()..source.find("mispelled").unwrap() + 9;
-        let (handle, app) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut app = Enso::new(window, cx);
-                    app.add_document(None, source.into(), None, window, cx);
-                    app.set_mode(Mode::Edit, window, cx);
-                    app
-                })
+        let (handle, app) = crate::test_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut app = Enso::new(window, cx);
+                app.add_document(None, source.into(), None, window, cx);
+                app.set_mode(Mode::Edit, window, cx);
+                app
             })
-            .unwrap()
         });
         cx.update_window(handle, |_, w, cx| {
             w.refresh();

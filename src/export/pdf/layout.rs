@@ -501,6 +501,12 @@ impl<'a> Layout<'a> {
     }
 
     fn html_block(&mut self, html: &str, frame: &Frame) {
+        if let Some(lines) = gpui_markdown::images::stack(html) {
+            for line in lines {
+                self.html_block(&html[line], frame);
+            }
+            return;
+        }
         if let Some(picture) = html_picture(html.trim()) {
             self.image(&picture.src, &picture.alt, &picture.width, picture.alignment, frame);
             return;

@@ -2,6 +2,8 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
 };
 
 /// enso's own folder inside a system folder (config or app data). Earlier
@@ -38,13 +40,65 @@ pub fn read_text(path: &Path) -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "This file is not UTF-8 text."))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Title,
+    Created,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeSort {
+    pub by: SortBy,
+    pub descending: bool,
+    pub folders_first: bool,
+}
+
+impl Default for TreeSort {
+    fn default() -> Self {
+        Self { by: SortBy::Title, descending: false, folders_first: true }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
     pub directory: bool,
+    /// Only the timestamp requested by the current sort, if available.
+    pub date: Option<SystemTime>,
 }
 
-pub fn list_folder(path: &Path) -> io::Result<Vec<Entry>> {
+impl TreeSort {
+    fn sort(self, entries: &mut [Entry]) {
+        // Cache each visible title once. It breaks ties for identical dates
+        // and provides a fallback on filesystems without creation times.
+        let key = |e: &Entry| (
+            e.date,
+            tree_label(&e.path, e.directory).to_lowercase(),
+            e.path.file_name().map(ToOwned::to_owned),
+        );
+        // Direction applies within each group. Missing timestamps always go last.
+        let group = |e: &Entry| (self.folders_first && !e.directory, e.date.is_none());
+        if self.descending {
+            entries.sort_by_cached_key(|e| (group(e), std::cmp::Reverse(key(e))));
+        } else {
+            entries.sort_by_cached_key(|e| (group(e), key(e)));
+        }
+    }
+}
+
+/// Only hide the Markdown suffix in the tree. Filesystem operations always
+/// use the real path, including its original extension and case.
+pub fn tree_label(path: &Path, directory: bool) -> String {
+    let name = if !directory && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+        path.file_stem()
+    } else {
+        path.file_name()
+    };
+    name.unwrap_or_default().to_string_lossy().into_owned()
+}
+
+pub fn list_folder(path: &Path, sort: TreeSort) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -60,36 +114,50 @@ pub fn list_folder(path: &Path) -> io::Result<Vec<Entry>> {
         entries.push(Entry {
             path: entry.path(),
             directory: kind.is_dir(),
+            date: match sort.by {
+                SortBy::Title => None,
+                SortBy::Created => entry.metadata().and_then(|m| m.created()).ok(),
+                SortBy::Modified => entry.metadata().and_then(|m| m.modified()).ok(),
+            },
         });
     }
-    entries.sort_by_key(|e| {
-        (
-            !e.directory,
-            e.path.file_name().unwrap_or_default().to_ascii_lowercase(),
-        )
-    });
+    sort.sort(&mut entries);
     Ok(entries)
 }
 
 /// A single path component the user typed, never a route out of its folder.
 fn plain_name(name: &str) -> io::Result<&Path> {
-    let name = name.trim();
+    if name.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Enter a name."));
+    }
+    // Use the same rules across workspaces synced to Windows, macOS and Linux.
+    let device = name.split('.').next().unwrap_or_default().trim().to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || device.strip_prefix("COM").or_else(|| device.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+    if reserved || name.ends_with(['.', ' ']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Use a non-reserved name without a trailing space or period."));
+    }
     let relative = Path::new(name);
-    if name.is_empty()
-        || relative.components().count() != 1
+    if relative.components().count() != 1
         || !matches!(relative.components().next(), Some(Component::Normal(_)))
-        || name.contains(['/', '\\', ':'])
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.contains(char::is_control)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Enter a filename without folders, such as Notes.md.",
+            "Names cannot contain / \\ : * ? \" < > | or control characters.",
         ));
     }
     Ok(relative)
 }
 
-pub fn create_file(root: &Path, name: &str) -> io::Result<PathBuf> {
-    let path = root.join(plain_name(name)?);
+pub fn create_document(root: &Path, name: &str) -> io::Result<PathBuf> {
+    let relative = plain_name(name)?;
+    if name.eq_ignore_ascii_case(".md") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Enter a document name before .md."));
+    }
+    let path = if is_markdown(relative) { root.join(relative) } else { root.join(format!("{name}.md")) };
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -249,7 +317,21 @@ pub fn rename(path: &Path, name: &str) -> io::Result<PathBuf> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "This item cannot be renamed."))?;
-    let target = parent.join(plain_name(name)?);
+    let relative = plain_name(name)?;
+    let target = if let Some(ext) = path.extension().filter(|ext| ext.eq_ignore_ascii_case("md"))
+        && !path.is_dir()
+    {
+        if name == tree_label(path, false) {
+            return Ok(path.to_path_buf());
+        }
+        if relative.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+            parent.join(relative)
+        } else {
+            parent.join(format!("{name}.{}", ext.to_string_lossy()))
+        }
+    } else {
+        parent.join(relative)
+    };
     if target == path {
         return Ok(target);
     }
@@ -379,15 +461,25 @@ pub fn changed_on_disk(
         .collect()
 }
 
-/// Of the folders shown, the ones whose modified time moved since they were
-/// listed, each with whether it still exists. Only a stat per folder: their
-/// contents are read again only when this says so.
-pub fn changed_folders(shown: Vec<(PathBuf, Option<std::time::SystemTime>)>) -> Vec<(PathBuf, bool)> {
+pub struct FolderWatch {
+    pub path: PathBuf,
+    pub stamp: Option<SystemTime>,
+    pub watch_modified: Option<Arc<[Entry]>>,
+}
+
+/// Editing a file in place need not touch the parent directory. Only check
+/// individual modification times when they determine the displayed order.
+pub fn changed_folders(shown: Vec<FolderWatch>) -> Vec<(PathBuf, bool)> {
     shown
         .into_iter()
-        .filter_map(|(folder, stamp)| match fs::metadata(&folder).and_then(|m| m.modified()) {
-            Ok(now) => (Some(now) != stamp).then_some((folder, true)),
-            Err(_) => Some((folder, false)),
+        .filter_map(|folder| match fs::metadata(&folder.path).and_then(|m| m.modified()) {
+            Ok(now) => {
+                let changed = Some(now) != folder.stamp || folder.watch_modified.is_some_and(|entries| {
+                    entries.iter().any(|e| fs::symlink_metadata(&e.path).and_then(|m| m.modified()).ok() != e.date)
+                });
+                changed.then_some((folder.path, true))
+            }
+            Err(_) => Some((folder.path, false)),
         })
         .collect()
 }
@@ -509,18 +601,62 @@ mod tests {
         );
     }
     #[test]
+    fn tree_sort_handles_missing_and_equal_creation_dates() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let entry = |name: &str, seconds: Option<u64>| Entry {
+            path: name.into(),
+            directory: false,
+            date: seconds.map(|s| UNIX_EPOCH + Duration::from_secs(s)),
+        };
+        let mut entries = [
+            entry("z.md", None), entry("Bravo.md", Some(10)), entry("alpha.md", Some(10)),
+            entry("Charlie.md", Some(5)), entry("A.md", None),
+        ];
+        let sort = TreeSort { by: SortBy::Created, ..Default::default() };
+        let names = |entries: &[Entry]| entries.iter().map(|e| tree_label(&e.path, false)).collect::<Vec<_>>();
+        sort.sort(&mut entries);
+        assert_eq!(names(&entries), ["Charlie", "alpha", "Bravo", "A", "z"]);
+        TreeSort { descending: true, ..sort }.sort(&mut entries);
+        assert_eq!(names(&entries), ["Bravo", "alpha", "Charlie", "z", "A"]);
+    }
+
+    #[test]
+    fn sidebar_names_are_portable_and_keep_markdown_extensions_on_disk() {
+        for name in ["", "   ", ".", "..", "a/b", "a\\b", "a:b", "a*", "a?", "a|b", "a\"b", "<a>", "a\u{0}", "a\nb",
+            "name.", "name ", "CON", "aux.txt", "nul", "PrN", "lpt9.md", "COM1", "COM¹.txt"] {
+            assert!(plain_name(name).is_err(), "{name:?}");
+        }
+        for name in ["Console", "COM10", "Meeting notes", "v2.0", "メモ"] {
+            assert!(plain_name(name).is_ok(), "{name:?}");
+        }
+        let root = std::env::temp_dir().join(format!("enso-sidebar-names-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = create_document(&root, "Notes.v2").unwrap();
+        assert_eq!(path, root.join("Notes.v2.md"));
+        assert_eq!(tree_label(&path, false), "Notes.v2");
+        assert!(create_document(&root, "Notes.v2.md").is_err());
+        assert!(create_document(&root, ".md").is_err());
+        let path = create_document(&root, "Page.MD").unwrap();
+        assert_eq!(tree_label(&path, false), "Page");
+        assert_eq!(rename(&path, "New.v1").unwrap(), root.join("New.v1.MD"));
+        assert_eq!(tree_label(&root.join("Folder.md"), true), "Folder.md");
+        assert_eq!(tree_label(&root.join("logo.png"), false), "logo.png");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn file_lifecycle_guards_existing_data() {
         let root = std::env::temp_dir().join(format!("enso-test-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
-        assert!(create_file(&root, "../escape.md").is_err());
-        assert!(create_file(&root, "a\\b.md").is_err());
-        let path = create_file(&root, "note.md").unwrap();
-        assert!(create_file(&root, "note.md").is_err());
+        assert!(create_document(&root, "../escape.md").is_err());
+        assert!(create_document(&root, "a\\b.md").is_err());
+        let path = create_document(&root, "note.md").unwrap();
+        assert!(create_document(&root, "note.md").is_err());
         let folder = create_folder(&root, "drafts").unwrap();
         assert!(folder.is_dir());
         assert!(create_folder(&root, "drafts").is_err());
         assert!(create_folder(&root, "../out").is_err());
-        create_file(&root, "other.md").unwrap();
+        create_document(&root, "other.md").unwrap();
         assert!(rename(&path, "other.md").is_err());
         assert!(rename(&path, "../escape.md").is_err());
         let path = rename(&path, "renamed.md").unwrap();
@@ -545,7 +681,7 @@ mod tests {
         );
         assert!(is_image(&source) && !is_image(&root.join("notes.md")));
         assert!(
-            list_folder(&root)
+            list_folder(&root, TreeSort::default())
                 .unwrap()
                 .iter()
                 .all(|e| !e.path.file_name().unwrap().to_string_lossy().starts_with('.'))

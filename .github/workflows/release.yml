@@ -39,9 +39,9 @@ jobs:
       ENSO_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - run: rustup show active-toolchain
+      - if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.arch }}
@@ -70,28 +70,17 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.arch }}
-      # build.rs embeds the app icon; .cargo/config.toml gives the main
-      # thread the 8 MB stack GPUI needs.
-      - run: cargo build --release --locked
-      # The portable zip: enso.exe runs from wherever it's unpacked.
-      - name: Package
+      - name: Build portable ZIP
         shell: pwsh
-        run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          $dir = "enso-$version-windows-${{ matrix.arch }}"
-          New-Item -ItemType Directory $dir | Out-Null
-          Copy-Item target/release/enso.exe "$dir/enso.exe"
-          Copy-Item README.md $dir
-          Copy-Item assets/font-licenses.txt $dir
-          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+        run: ./scripts/build-windows.ps1 -Mode Portable -Arch ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
           name: enso-windows-${{ matrix.arch }}
-          path: enso-*-windows-*.zip
+          path: dist/enso-*-windows-*.zip
           if-no-files-found: error
 
   # The installers, made from each architecture's enso.exe on an x64 runner,
@@ -112,15 +101,9 @@ jobs:
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          New-Item -ItemType Directory dist | Out-Null
           foreach ($arch in "x64", "arm64") {
-            $name = "enso-$version-windows-$arch"
-            Expand-Archive "zips/$name.zip" -DestinationPath unpacked
-            & $iscc /Qp "/DVersion=$version" "/DArch=$arch" "/DSource=$PWD\unpacked\$name\enso.exe" "/DOutput=$PWD\dist" installer\windows\enso.iss
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ./scripts/build-windows.ps1 -Mode Installer -Arch $arch -ZipDirectory zips
           }
-          Get-ChildItem dist
       - uses: actions/upload-artifact@v4
         with:
           name: enso-windows-installers
@@ -149,16 +132,14 @@ jobs:
             pkg-config libfontconfig-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev \
             libvulkan-dev libssl-dev libzstd-dev dpkg-dev file
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup show active-toolchain
       # Keyed by runner image too: a cache built on another Ubuntu doesn't load.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.arch }}-${{ matrix.runner }}
       - name: Packaging tools
         run: cargo install --locked cargo-deb cargo-generate-rpm
-      - run: cargo build --release --locked
-      # AppImage, .deb, .rpm and the .tar.gz with install.sh.
-      - run: ./scripts/package-linux.sh ${{ matrix.arch }} dist
+      - run: make linux
       - uses: actions/upload-artifact@v4
         with:
           name: enso-linux-${{ matrix.arch }}

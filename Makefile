@@ -1,31 +1,50 @@
-.DEFAULT_GOAL := help
+.PHONY: help dev build release test check clippy fmt app dmg dmg.intel windows linux app.debug quicklook install install.linux clean
 
 APP := target/enso.app
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
-.PHONY: help run check test build.macos app app.debug quicklook install install.linux clean
+help: ## Show available targets
+	@grep -E '^[a-zA-Z_.-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-13s\033[0m %s\n", $$1, $$2}'
 
-help: ## List the targets
-	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_.-]+:.*## / {printf "  make %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+dev: ## Run GPUI app in dev mode
+	cargo run --locked --bin enso
 
-run: ## Run enso from source
-	cargo run
+build: ## Build debug binary
+	cargo build --locked --workspace
 
-check: ## Type-check without building
-	cargo check
+release: ## Build optimized release binary
+	cargo build --locked --release --workspace
 
-test: ## Run the app's and the Quick Look renderer's tests
-	cargo test --bin enso
-	CARGO_TARGET_DIR=target/quicklook cargo test --manifest-path macos/quicklook/Cargo.toml
+test: ## Run GPUI, UI and Quick Look tests
+	cargo test --locked --workspace --features ui-tests
+	cargo test --locked --target-dir target/quicklook --manifest-path macos/quicklook/Cargo.toml
 
-build.macos: ## Release build, enso.app with Quick Look, signature and DMG
-	./scripts/build-mac.sh
+check: ## Cargo check
+	cargo check --locked --workspace
 
-app: ## Release enso.app (with Quick Look), no DMG
+clippy: ## Cargo clippy (warnings allowed)
+	cargo clippy --locked --workspace
+
+fmt: ## Format GPUI Rust sources
+	cargo fmt
+
+app: ## Build release macOS enso.app bundle with Quick Look (no DMG)
 	./scripts/bundle-macos.sh
 
-app.debug: ## Quick unoptimized enso.app for trying changes
+app.debug: ## Build unoptimized macOS enso.app for testing
 	./scripts/bundle-macos.sh --debug
+
+dmg: ## Build release macOS enso.app bundle and .dmg installer
+	./scripts/build-mac.sh
+
+dmg.intel: ## Build Intel (x86_64) macOS .app bundle and .dmg (cross-build)
+	ENSO_TARGET=x86_64-apple-darwin ./scripts/build-mac.sh
+
+windows: ## Build Windows installer and portable ZIP on Windows
+	pwsh -NoProfile -File ./scripts/build-windows.ps1
+
+linux: ## Build Linux AppImage, DEB, RPM and tarball on Linux
+	./scripts/build-linux.sh
 
 quicklook: ## Rebuild only the Quick Look extension inside an existing enso.app
 	@test -d $(APP) || { echo "No $(APP) yet: run 'make app' first."; exit 1; }
@@ -43,5 +62,5 @@ install: ## Copy enso.app to /Applications and register it and its Quick Look pr
 install.linux: ## Linux: add enso to the app launcher, with its icon (after cargo build)
 	./scripts/install-linux.sh
 
-clean: ## Remove build output
+clean: ## Clean Cargo build artifacts
 	cargo clean

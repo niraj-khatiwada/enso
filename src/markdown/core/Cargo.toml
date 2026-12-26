@@ -1,0 +1,12 @@
+[package]
+name = "gpui-markdown"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Markdown document model, editing and GPUI rendering primitives"
+
+[dependencies]
+gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "x11"] }
+markdown = "1.0.0"
+unicode-segmentation = "1"
