@@ -1,3 +1,13 @@
 // Windows resources. GPUI loads icon #1 as the window and taskbar icon; File
 // Explorer shows it as the executable's icon.
 1 ICON "enso.ico"
+
+// GPUI Kit 0.13 depends on gpui-fast with `windows-manifest-provided-by-host`,
+// so gpui-fast does not embed its own application manifest. Without one,
+// Windows loads comctl32.dll v5.82, which exports no TaskDialogIndirect, and
+// gpui-fast-windows' static import of it fails before main runs.
+// See assets/enso.manifest.xml: Common-Controls 6.0.0.0 and PerMonitorV2 DPI.
+#ifndef RT_MANIFEST
+#define RT_MANIFEST 24
+#endif
+1 RT_MANIFEST "enso.manifest.xml"
